@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Jean-Francois Gout
-"""Lunar Flash Viewer: ZWO ASI preview, camera ROI, RAW8/RAW16 and Moon overlay.
+"""Lunar Flash Viewer: ZWO ASI or QHYCCD preview, camera ROI, RAW8/RAW16 and Moon overlay.
 
 Requires: pip install numpy PySide6 zwoasi
-Set ZWO_ASI_LIB=/path/to/libASICamera2.so before running.
+ZWO: set ZWO_ASI_LIB=/path/to/libASICamera2.so if the SDK is not found.
+QHY: set QHYCCD_LIB=/path/to/libqhyccd.so if the SDK is not found (qhy_camera.py).
 """
 import argparse
 import math
@@ -31,7 +32,9 @@ from mount_backends import (EkosPulseBridge, ASCOMPulseBridge, calibrate_vectors
                             direction_vector)
 from calibration_gate import usable_lunar_center
 from tracking_evidence import recent_verified_measurements, verification_diagnostic
-from camera_discovery import load_asi_sdk, list_zwo_cameras
+from camera_discovery import (load_asi_sdk, list_zwo_cameras, find_cameras, select_camera,
+                              sdks_for_spec, camera_factory)
+from qhy_camera import QhyError
 from automatic_geometry import (exposure_schedule, gain_schedule, examine_frame,
                                 consensus_geometry, choose_best_candidate, candidate_score,
                                 manual_seed_geometry, validate_deep_boundary)
@@ -47,7 +50,7 @@ from PySide6.QtWidgets import (
 import zwoasi as asi
 
 
-APP_VERSION = '3.28'
+APP_VERSION = '3.29'
 
 # Auto-find reference fitter: 'robust_v328' (default since v3.28) or the
 # previous 'reviewed_v05' Lunar Geometry Lab path.
@@ -319,11 +322,15 @@ class CameraThread(QThread):
     ready = Signal(dict)
     configuration = Signal(dict)
     high_speed_status = Signal(bool, bool, str)  # supported, actual enabled, note
+    gps_status = Signal(object)                   # GPS cameras: summary dict, every ~2 s
     failed = Signal(str)
 
-    def __init__(self, camera_id=0, width=None, height=None, initial_bin=1):
+    def __init__(self, camera_id=0, width=None, height=None, initial_bin=1, camera_factory=None):
         super().__init__()
         self.camera_id = camera_id
+        # callable(camera_id) -> camera with python-zwoasi's Camera API
+        # (zwoasi.Camera by default; qhy_camera.QhyCamera for QHY cameras).
+        self.camera_factory = camera_factory
         self.target_width, self.target_height = width, height
         self.initial_bin = int(initial_bin)
         self.lock = threading.Lock()
@@ -341,6 +348,7 @@ class CameraThread(QThread):
         self.session_settings = {}
         self.settings_history = []
         self.sdk_drops_final = None
+        self.gps_summary = None    # GPS cameras (QHY174M-GPS): see _gps_update
         self.max_live_exposure_us = 2_000_000  # avoid multi-minute SDK waits in live video
         self.preview_interval = 1.0 / 12.0     # GUI preview rate (science rate is unaffected)
 
@@ -380,12 +388,51 @@ class CameraThread(QThread):
         with self.lock:
             self.requested_target_temp = int(degrees)
 
+    def _gps_update(self, gps, arrival):
+        """Running GPS summary for the window and the session report: state, the
+        last fix, and how long frames take to reach the PC after the exposure
+        ends (host arrival minus GPS exposure end; median of recent frames)."""
+        g = self.gps_summary
+        if g is None:
+            g = self.gps_summary = dict(frames=0, frames_locked=0, header_errors=0, state=None,
+                                        latitude=None, longitude=None, last_start_utc=None,
+                                        first_locked_utc=None, arrival_delay_ms_median=None,
+                                        arrival_delay_ms_min=None, arrival_delay_ms_max=None,
+                                        _delays=[])
+        g['frames'] += 1
+        if 'error' in gps:
+            g['header_errors'] += 1
+            return
+        g['state'] = gps.get('state')
+        g['last_start_utc'] = gps.get('start_utc')
+        if gps.get('locked'):
+            g['frames_locked'] += 1
+            g['first_locked_utc'] = g['first_locked_utc'] or gps.get('start_utc')
+            g['latitude'], g['longitude'] = gps.get('latitude'), gps.get('longitude')
+            delays = g['_delays']
+            delays.append((arrival - gps['end_unix']) * 1000.0)
+            if len(delays) > 500:
+                del delays[:len(delays) - 500]
+            if len(delays) % 25 == 1 or len(delays) < 25:
+                ordered = sorted(delays)
+                g['arrival_delay_ms_median'] = round(ordered[len(ordered) // 2], 2)
+                g['arrival_delay_ms_min'] = round(ordered[0], 2)
+                g['arrival_delay_ms_max'] = round(ordered[-1], 2)
+
+    def gps_report(self):
+        """The GPS summary without internal fields (None for cameras without GPS)."""
+        if self.gps_summary is None:
+            return None
+        return {k: v for k, v in self.gps_summary.items() if not k.startswith('_')}
+
     def run(self):
         camera = None
         running = False
         try:
-            camera = asi.Camera(self.camera_id)
+            camera = (self.camera_factory or asi.Camera)(self.camera_id)
             info = camera.get_camera_property()
+            # The QHY SDK has no dropped-frame counter: report "unknown", not 0.
+            drop_counter = bool(getattr(camera, 'counts_dropped_frames', True))
             controls = camera.get_controls()
             exposure, gain = controls['Exposure'], controls['Gain']
             cooler_controls = ('CoolerOn' in controls and 'TargetTemp' in controls)
@@ -494,7 +541,9 @@ class CameraThread(QThread):
             apply_configuration(roi, image_type, current_bin)
             self.session_camera_info = dict(camera_name=info['Name'],
                                             sensor_width=sensor_w, sensor_height=sensor_h,
-                                            adc_bit_depth=bit_depth)
+                                            adc_bit_depth=bit_depth,
+                                            camera_sdk=info.get('Sdk', 'ZWO'),
+                                            gps_timestamps=bool(info.get('GPSHeader', False)))
             record_camera_settings('capture started')
             self.ready.emit(dict(name=info['Name'], min_exp=min_exp, max_exp=max_exp,
                                  exp=current_exp, min_gain=min_gain, max_gain=max_gain,
@@ -627,13 +676,17 @@ class CameraThread(QThread):
                             data = camera.get_video_data(timeout=timeout_ms)
                     else:
                         data = camera.get_video_data(timeout=timeout_ms)
-                except asi.ZWO_Error as exc:
+                except (asi.ZWO_Error, QhyError) as exc:
                     # A timeout can occur while changing settings or under USB load.
                     if 'timeout' in str(exc).lower():
                         continue
                     raise
                 frames += 1
                 self.frame_sequence += 1
+                arrival = time.time()
+                frame_meta = getattr(camera, 'last_frame_metadata', None)
+                if frame_meta and frame_meta.get('gps'):
+                    self._gps_update(frame_meta['gps'], arrival)
                 now = time.monotonic()
                 if now - last_temperature >= 2.0:
                     sensor_temp = None
@@ -653,6 +706,8 @@ class CameraThread(QThread):
                     latest_cooler_on = cooler_on
                     latest_temperature_utc = dt.datetime.now(dt.timezone.utc).isoformat() if sensor_temp is not None else None
                     self.temperature.emit((sensor_temp, cooler_power, cooler_on))
+                    if self.gps_summary is not None:
+                        self.gps_status.emit(dict(self.gps_summary))
                     last_temperature = now
                 if self.flash_worker is not None and self.flash_worker.enabled:
                     # Snapshot the settings for THIS acquired frame. This is
@@ -679,7 +734,8 @@ class CameraThread(QThread):
                     # per-frame camera snapshot for event metadata.
                     self.flash_worker.submit(
                         make_packet(data, roi[2], roi[3], image_type == asi.ASI_IMG_RAW16,
-                                    bit_depth, time.time(), self.frame_sequence, snapshot_cache), roi)
+                                    bit_depth, arrival, self.frame_sequence, snapshot_cache,
+                                    frame_meta), roi)
                 if now - last_preview >= self.preview_interval:
                     width, height = roi[2], roi[3]
                     if image_type == asi.ASI_IMG_RAW16:
@@ -730,7 +786,8 @@ class CameraThread(QThread):
                         last_detection = now
                     last_preview = now
                 if now - tick >= 1.0:
-                    self.stats.emit(frames / (now - tick), camera.get_dropped_frames())
+                    self.stats.emit(frames / (now - tick),
+                                    camera.get_dropped_frames() if drop_counter else -1)
                     frames, tick = 0, now
         except Exception as exc:
             if not self.isInterruptionRequested():
@@ -738,7 +795,8 @@ class CameraThread(QThread):
         finally:
             if camera is not None:
                 try:
-                    self.sdk_drops_final = int(camera.get_dropped_frames())
+                    if getattr(camera, 'counts_dropped_frames', True):
+                        self.sdk_drops_final = int(camera.get_dropped_frames())
                 except Exception:
                     pass
                 try:
@@ -1714,7 +1772,7 @@ class GeometryProbeWorker(QThread):
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, camera_id, width, height, initial_bin=1):
+    def __init__(self, camera_id, width, height, initial_bin=1, camera_factory=None):
         super().__init__()
         self.setWindowTitle(f'Lunar Flash Viewer v{APP_VERSION} — robust Moon geometry')
         self.resize(1350, 850)
@@ -1920,7 +1978,8 @@ class MainWindow(QMainWindow):
         self.high_speed_checkbox = QCheckBox('High-speed sensor readout')
         self.high_speed_checkbox.setEnabled(False)
         self.high_speed_checkbox.setToolTip(
-            'Use the ASI SDK high-speed ADC mode. May reduce ADC precision and increase noise.')
+            'Use the ASI SDK high-speed ADC mode (ZWO cameras only). May reduce ADC precision '
+            'and increase noise.')
         self.high_speed_checkbox.toggled.connect(self.high_speed_changed)
         self.high_speed_label = QLabel('High-speed: checking camera support…')
         self.high_speed_label.setWordWrap(True)
@@ -1934,6 +1993,12 @@ class MainWindow(QMainWindow):
         self.gain_slider.setEnabled(False)
         self.gain_slider.valueChanged.connect(self.gain_changed)
         self.fps_label = QLabel('Camera FPS: —')
+        self.gps_label = QLabel('GPS: —')
+        self.gps_label.setWordWrap(True)
+        self.gps_label.setToolTip('QHY174M-GPS: exposure start/end times from the camera GPS, saved per '
+                                  'frame in event files. "Delay" is how long frames take to reach the '
+                                  'PC after the exposure ends (host clock minus GPS).')
+        self.gps_label.setVisible(False)
         self.fps_label.setStyleSheet('font-weight: bold; font-size: 17px;')
         self.camera_temp_label = QLabel('Sensor: — °C')
         self.cooler_power_label = QLabel('Cooler power: —')
@@ -2005,7 +2070,7 @@ class MainWindow(QMainWindow):
             sidebar.addWidget(container)
             return container
 
-        group('CAMERA', [self.fps_label, self.format_label, self.format_combo,
+        group('CAMERA', [self.fps_label, self.gps_label, self.format_label, self.format_combo,
                          self.bin_label, self.bin_combo,
                          self.high_speed_checkbox, self.high_speed_label,
                          self.exp_label, self.exp_slider, self.gain_label, self.gain_slider])
@@ -2216,7 +2281,8 @@ class MainWindow(QMainWindow):
         self.moon_phase_refresh = QTimer(self)
         self.moon_phase_refresh.timeout.connect(self.update_moon_phase_ui)
         self.moon_phase_refresh.start(120000)
-        self.camera_thread = CameraThread(camera_id, width, height, initial_bin=initial_bin)
+        self.camera_thread = CameraThread(camera_id, width, height, initial_bin=initial_bin,
+                                          camera_factory=camera_factory)
         self.camera_thread.flash_worker = self.flash_worker
         self.camera_thread.detection_frame.connect(self.detector.submit)
         self.camera_thread.geometry_frame.connect(self.on_auto_geom_frame)
@@ -2226,6 +2292,7 @@ class MainWindow(QMainWindow):
         self.camera_thread.frame_ready.connect(self.on_frame)
         self.camera_thread.stats.connect(self.on_stats)
         self.camera_thread.temperature.connect(self.on_temperature)
+        self.camera_thread.gps_status.connect(self.on_gps_status)
         self.camera_thread.failed.connect(self.on_error)
         self.camera_thread.start()
 
@@ -4423,7 +4490,7 @@ class MainWindow(QMainWindow):
         x, y, width, height = self.roi
         self.status_label.setText(f'{self.camera_name} | ROI ({x},{y}) {width}×{height} '
                                   f'of {self.sensor_width}×{self.sensor_height} | '
-                                  f'{self.format_name} | Bin{self.bin_factor} | High-speed: {"ON" if self.high_speed_enabled else "OFF"} | {self.fps:.1f} fps | SDK drops: {self.dropped} | '
+                                  f'{self.format_name} | Bin{self.bin_factor} | High-speed: {"ON" if self.high_speed_enabled else "OFF"} | {self.fps:.1f} fps | SDK drops: {self.dropped if self.dropped >= 0 else "n/a"} | '
                                   f'Analysis: {self.analysis_processed:,} processed / {self.analysis_evaluated:,} evaluated / 'f'{self.analysis_dropped:,} dropped / {self.analysis_queued} queued 'f'({self.analysis_fps:.1f} FPS) | Saved: '
                                   f'pixel {self.saved_event_counts["likely_pixel_error"]}, '
                                   f'satellite {self.saved_event_counts["likely_satellite"]}, '
@@ -4448,6 +4515,20 @@ class MainWindow(QMainWindow):
 
     def target_temp_changed(self, value):
         self.camera_thread.change_target_temp(value)
+
+    def on_gps_status(self, gps):
+        self.gps_label.setVisible(True)
+        state = gps.get('state') or 'no data'
+        text = f"GPS: {state}"
+        if gps.get('frames'):
+            text += f" ({gps.get('frames_locked', 0) * 100 // gps['frames']}% of frames locked)"
+        if gps.get('arrival_delay_ms_median') is not None:
+            text += f" | delay to PC {gps['arrival_delay_ms_median']:.1f} ms"
+        if gps.get('header_errors'):
+            text += f" | {gps['header_errors']} unreadable headers"
+        self.gps_label.setText(text)
+        colour = '#2a2' if state == 'locked' else '#c80'
+        self.gps_label.setStyleSheet(f'color: {colour};')
 
     def on_temperature(self, telemetry):
         temp, power, cooler = telemetry
@@ -4570,7 +4651,8 @@ class MainWindow(QMainWindow):
 
     def on_stats(self, fps, dropped):
         self.fps, self.dropped = fps, dropped
-        self.fps_label.setText(f'Camera FPS: {fps:.1f}  |  SDK drops: {dropped}')
+        drops = dropped if dropped >= 0 else 'n/a (not counted by this SDK)'
+        self.fps_label.setText(f'Camera FPS: {fps:.1f}  |  SDK drops: {drops}')
         self.update_status()
 
     def on_error(self, message):
@@ -4579,7 +4661,7 @@ class MainWindow(QMainWindow):
         self.format_combo.setEnabled(False)
         self.high_speed_checkbox.setEnabled(False)
         self.status_label.setText('Camera error')
-        QMessageBox.critical(self, 'ASI camera error', message)
+        QMessageBox.critical(self, 'Camera error', message)
 
     def write_session_report(self):
         """Write a human-readable JSON summary on normal GUI shutdown."""
@@ -4602,9 +4684,10 @@ class MainWindow(QMainWindow):
                       session_start_utc=started.isoformat(), session_end_utc=ended.isoformat(),
                       duration_seconds=round((ended-started).total_seconds(), 3),
                       camera=getattr(camera,'session_camera_info', {'name': self.camera_name}),
+                      gps=(camera.gps_report() if hasattr(camera, 'gps_report') else None),
                       camera_frames_acquired=int(camera.frame_sequence),
                       sdk_dropped_frames=(camera.sdk_drops_final if camera.sdk_drops_final is not None
-                                          else int(self.dropped)),
+                                          else int(self.dropped) if self.dropped >= 0 else None),
                       initial_camera_settings=(camera.settings_history[0]['settings']
                                                if camera.settings_history else None),
                       final_camera_settings=dict(camera.session_settings),
@@ -4683,9 +4766,19 @@ class MainWindow(QMainWindow):
         event.accept()
 
 
-def main():
-    parser = argparse.ArgumentParser(description='Live ZWO ASI preview with sensor ROI and RAW16')
-    parser.add_argument('--camera', type=int, default=None, help='ASI camera index (skip chooser)')
+def _start_error(parser, args, message):
+    """An option error: a message box when started from the start window, else argparse's."""
+    if args.start_dialog:
+        QMessageBox.critical(None, 'KFDS', message)
+        return 2
+    parser.error(message)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description='Live ZWO ASI or QHYCCD preview with sensor ROI and RAW16')
+    parser.add_argument('--camera', default=None,
+                        help='Camera to use (skip the chooser): a number (all cameras, ZWO first), '
+                             'zwo, zwo:N, qhy, qhy:N or qhy:<camera id>')
     parser.add_argument('--bin', type=int, choices=(1, 2), default=1, help='Sensor binning at startup (default 1)')
     parser.add_argument('--width', type=int, default=None, help='Optional initial centered ROI width; default full sensor')
     parser.add_argument('--height', type=int, default=None, help='Optional initial centered ROI height; default full sensor')
@@ -4695,43 +4788,69 @@ def main():
     parser.add_argument('--analysis-threads', type=int, default=0,
                         help='OpenCV worker threads (0 = OpenCV default). On 2-4 core PCs, '
                              '1-2 can reduce contention with camera acquisition.')
-    args = parser.parse_args()
+    qhy = parser.add_argument_group('QHY cameras')
+    qhy.add_argument('--qhy-read-mode', type=int, default=None,
+                     help='QHY read mode number (default: the camera\'s; see SharpCap or the QHY SDK)')
+    qhy.add_argument('--qhy-offset', type=int, default=None,
+                     help='QHY offset/black level (default: the camera\'s default offset)')
+    qhy.add_argument('--qhy-usb-traffic', type=int, default=None,
+                     help='QHY USB traffic (lower = faster frames; default: the camera\'s)')
+    qhy.add_argument('--qhy-gps', choices=('auto', 'on', 'off'), default='auto',
+                     help='GPS time stamps of the QHY174M-GPS (default: on when the camera has GPS)')
+    parser.add_argument('--start-dialog', action='store_true',
+                        help='Choose the camera and these options in a start window (remembered)')
+    args = parser.parse_args(argv)
     # Several CPU-bound Python threads share the GIL. With the default 5 ms
     # switch interval the camera thread can wait a whole frame period
     # (>200 fps) before it may call the SDK again; 1 ms bounds that wait.
     sys.setswitchinterval(0.001)
+    app = QApplication.instance() or QApplication(sys.argv[:1])
+    import start_dialog
+    start_dialog.apply_saved_sdk_paths()
+    choice = None
+    if args.start_dialog:
+        choice = start_dialog.run(args)
+        if choice is None:
+            return 0
     if args.analysis_threads > 0:
         cv2.setNumThreads(int(args.analysis_threads))
     if not (0.5 <= args.preview_fps <= 60):
-        parser.error('--preview-fps must be between 0.5 and 60')
+        return _start_error(parser, args, '--preview-fps must be between 0.5 and 60')
     if (args.width is None) != (args.height is None):
-        parser.error('Specify both --width and --height, or neither for full sensor')
+        return _start_error(parser, args, 'Specify both --width and --height, or neither for full sensor')
     if args.width is not None and (args.width < 8 or args.height < 2):
-        parser.error('ROI must be at least 8 × 2 pixels')
-    app = QApplication(sys.argv[:1])
+        return _start_error(parser, args, 'ROI must be at least 8 × 2 pixels')
     try:
-        load_sdk()
-        cameras = list_zwo_cameras()
+        if choice is not None:
+            cameras, problems = [choice], []
+        else:
+            cameras, problems = find_cameras(sdks_for_spec(args.camera))
         if not cameras:
-            raise RuntimeError('No ZWO ASI cameras found. Check SDK, USB cable, and camera drivers.')
-        if args.camera is None:
+            raise RuntimeError('No ZWO or QHY camera found. Check the SDK, the USB cable and the camera '
+                               'drivers, and close other programs that use the camera.'
+                               + ('\n\n' + '\n'.join(problems) if problems else ''))
+        if choice is None:
+            choice = select_camera(args.camera, cameras)
+        if choice is None:
             if len(cameras) > 1:
-                choices = [f'{i}: {name}' for i, name in enumerate(cameras)]
-                choice, accepted = QInputDialog.getItem(None, 'Choose camera',
-                                  'Multiple ZWO cameras detected. Select the camera to use:',
+                choices = [f'{i}: {c.label}' for i, c in enumerate(cameras)]
+                picked, accepted = QInputDialog.getItem(None, 'Choose camera',
+                                  'Several cameras detected. Select the camera to use:',
                                   choices, 0, False)
                 if not accepted:
                     return 0
-                args.camera = choices.index(choice)
+                choice = cameras[choices.index(picked)]
             else:
-                args.camera = 0
-        if not 0 <= args.camera < len(cameras):
-            raise RuntimeError(f'Camera index {args.camera} invalid. Connected: {cameras}')
-        print('ASI cameras:', ', '.join(f'{i}: {name}' for i, name in enumerate(cameras)))
+                choice = cameras[0]
+        print('Cameras:', ', '.join(f'{i}: {c.label}' for i, c in enumerate(cameras)))
+        print('Using:', choice.label)
+        factory = camera_factory(choice, qhy_read_mode=args.qhy_read_mode, qhy_offset=args.qhy_offset,
+                                 qhy_usb_traffic=args.qhy_usb_traffic,
+                                 qhy_gps={'auto': None, 'on': True, 'off': False}[args.qhy_gps])
     except Exception as exc:
-        QMessageBox.critical(None, 'ASI initialization error', str(exc))
+        QMessageBox.critical(None, 'Camera initialization error', str(exc))
         return 1
-    window = MainWindow(args.camera, args.width, args.height, initial_bin=args.bin)
+    window = MainWindow(choice.ident, args.width, args.height, initial_bin=args.bin, camera_factory=factory)
     window.camera_thread.preview_interval = 1.0 / float(args.preview_fps)
     window.show()
     return app.exec()

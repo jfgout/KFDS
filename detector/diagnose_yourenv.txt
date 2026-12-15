@@ -1,0 +1,24 @@
+python 3.10.11 Windows AMD64
+numpy 2.2.6 | opencv 5.1.0 | scipy 1.15.3
+cv2 threads 20 | optimized True
+numpy default int int64 | intp int64
+case {'bright_angle_deg': 5.0749, 'cx': 723.6, 'cy': 349.9567, 'earthshine': 0.0, 'fraction': 0.5, 'halo_fraction': 0.0102, 'height': 700, 'peak_adu': 163.4078, 'r': 252.0, 'seed': 11, 'seeing_sigma': 2.378, 'stars': 1, 'width': 900}
+frame f3554d0f24 uint8 (700, 900) sum=8.20004e+06
+truth circle (723.6, 349.957, 252.0)
+to_uint8 f3554d0f24 uint8 (700, 900) sum=8.20004e+06
+GaussianBlur cfc6a2f76d float32 (700, 900) sum=8.20007e+06
+Sobel 29df1c90c3 float32 (700, 900) sum=244108
+Canny(dx,dy) 07ac318dde uint8 (700, 900) sum=2.22028e+06
+resize 29b978d0af uint8 (350, 450) sum=2.06968e+06
+connectedComponents 18a24ea0e9 int32 (185, 5) sum=843052
+rng [944, 625, 684, 897, 578] [0.625095466605, 0.89721380097]
+_downsample[0] 3aaa06bec4 uint8 (498, 640) sum=4.1485e+06 | 0.711111 | 0.711429
+_noise_and_sky[0] 5 | 1.04836
+_edge_points[0] 53fc507f41 float64 (6000, 2) sum=4.92678e+06 | ebc023d298 float64 (6000, 2) sum=3263.82 | 9c2db248a0 float64 (6000,) sum=122266 | 99b55a91f9 float32 (498, 640) sum=4.14849e+06
+_score_hypotheses[0] e9596f4116 float64 (7,) sum=400.698
+_score_hypotheses[1] 92b3b79dce float64 (7,) sum=3769
+_bright_points[0] 4b181cefd6 float64 (3210, 2) sum=2.71662e+06
+fit_limb_circle[0] circle=(515.7974493203725, 253.3314486429386, 174.8109731454005), ok=False, inliers=177, coverage_deg=60.0, visible_limb_deg=270.0, rms_px=0.4086, limb_contrast=111.0549, saturated_limb_fraction=0.0, bloom_offset_px=None, radius_saturation_biased=False, lit_outside_fraction=0.0, confidence=0.2149, noise=1.0484
+RESULT circle_ok False | boundary_ok False | circle (725.54, 356.29, 245.77)
+RESULT status limb_low_confidence
+RESULT centre error px 6.626

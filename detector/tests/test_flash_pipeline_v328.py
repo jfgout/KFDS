@@ -2,8 +2,8 @@
 # Copyright (C) 2026 Jean-Francois Gout
 """v3.28 flash worker: windowed analysis, event classification, RAW16 scaling.
 
-Runs headless: a tiny PySide6.QtCore stand-in is installed only if PySide6
-is not available.
+Runs headless with the tiny PySide6.QtCore stand-in (tests/conftest.py
+installs it for every test, whether or not PySide6 is installed).
 """
 import sys
 import tempfile
@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / 'tools'))
 import qt_stub  # noqa: E402
-qt_stub.install()
+qt_stub.install(force=True)
 
 import flash_detection as fd  # noqa: E402
 from flash_injection import build_sequence, run_worker  # noqa: E402

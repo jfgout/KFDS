@@ -31,7 +31,11 @@ Zooming in on the raw frames around the trigger (same display stretch in every p
 
 And as an animation over all 21 saved frames, slowed down. The trigger and the next frame are held longer, and the trigger frame is outlined:
 
-![Animated zoom of the 21 saved frames around the flash](images/real_event_flash.gif)
+![Animated zoom of the 21 saved frames around the flash](images/real_event_cutout.gif)
+
+The same frames over the whole field of view (the flash is circled; it is tiny at this scale, which is why the search runs at native resolution):
+
+![Animated whole-frame view of the 21 saved frames, with the flash position circled](images/real_event_full.gif)
 
 What makes this a good candidate:
 
@@ -96,7 +100,14 @@ The significance (σ) is each value divided by the frame-to-frame scatter of the
 
 ## Reproducing the figures
 
-The analysis plots come straight from `analysis/lunar_flash_photometry.py`. The overview, zoom strip and animation are made by [`make_example_figures.py`](images/make_example_figures.py) from the same event folder:
+The analysis plots and both animations come straight from `analysis/lunar_flash_photometry.py`:
+
+```bash
+python analysis/lunar_flash_photometry.py lunar_events/strong_candidate/20261118T015611_168350Z_1162bc \
+    --gif both --gif-cutout-size 246 --gif-full-width 640 --gif-full-levels 48 --gif-hold 1000
+```
+
+The overview image and the zoom strip are made by [`make_example_figures.py`](images/make_example_figures.py) from the same event folder:
 
 ```bash
 python docs/images/make_example_figures.py lunar_events/strong_candidate/20261118T015611_168350Z_1162bc

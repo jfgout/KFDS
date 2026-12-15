@@ -6,9 +6,9 @@ Technical reference for `analysis/lunar_flash_photometry.py`. For everyday use, 
 
 `lunar_flash_photometry.py` is an **offline batch screening program** for candidate lunar-impact-flash events recorded by the KFDS detector (`detector/lunar_viewer.py`, formerly *Lunar Flash Viewer*). It reads an `event.json` file and the corresponding event PNGs, subtracts a temporal background, measures the candidate's brightness through several fixed apertures, compares the immediate next frame with the trigger's spatial pattern, and generates diagnostic plots and CSVs.
 
-**Source provenance:** This manual describes the script as saved on **November 19, 2026**, including the later `--only-consecutive` option; the copy in `analysis/` is that script, unchanged apart from a two-line license header (GPL-3.0-or-later). It does not document the detector's geometry fitting, guiding, flash trigger or camera driver (see the [developer guide](developer-guide.md)).
+**Source provenance:** This manual describes the script as saved on **November 19, 2026**, including the later `--only-consecutive` option; the copy in `analysis/` is that script with a two-line license header (GPL-3.0-or-later) and the optional `--gif` animations added in December 2026. The photometry itself is unchanged. It does not document the detector's geometry fitting, guiding, flash trigger or camera driver (see the [developer guide](developer-guide.md)).
 
-**Scope:** The script produces `difference_crops.png`, a **single comparison panel of small difference-image cutouts**. It does **not** generate timestamp-overlaid full-frame PNG sequences, zoomed PNG sequences, calibrated fluxes or magnitudes.
+**Scope:** The script produces `difference_crops.png`, a **single comparison panel of small difference-image cutouts**, and, with `--gif`, timestamp-labelled animated GIFs of a zoom around the trigger and of the whole frame. It does **not** produce calibrated fluxes or magnitudes.
 
 ## 2. Dependencies and execution model
 
@@ -16,7 +16,7 @@ Technical reference for `analysis/lunar_flash_photometry.py`. For everyday use, 
 - No PySide6, Qt, ZWO SDK, KStars/Ekos, INDI, or GPU is required.
 - Batch command-line program; runs on Linux, macOS, and Windows with an ordinary Python environment.
 - Uses Matplotlib's `Agg` noninteractive backend, so it can run headlessly on a cluster.
-- Reads image cutouts from source PNGs; it does not load the entire frame sequence into RAM.
+- Reads image cutouts from source PNGs; it does not load the entire frame sequence into RAM. With `--gif`, each full frame is read once more, one at a time, and only the (cropped or downscaled) GIF frames are kept in memory.
 - Processing is serial: events are analyzed one at a time; there are no worker threads.
 
 Install in a virtual environment (from the repository root):
@@ -47,17 +47,18 @@ Note that the detector's output folder has category folders such as `strong_cand
 
 ## 3. Source-file map
 
-The implementation is a **single script** (277 lines). Everything is top-level; there are no classes.
+The implementation is a **single script** (529 lines). Everything is top-level; there are no classes.
 
 | Approximate source lines | Symbol | Responsibility |
 |---|---|---|
-| 1-22 | license header, imports and backend | Runtime dependencies; select headless plotting |
-| 25-39 | `load_crop(path, x, y, radius)` | Read a fixed-size image cutout centered on candidate position; reject edge cases and non-grayscale RGB |
-| 42-54 | `robust_std`, `is_finite`, `fmt` | Noise and status formatting helpers |
-| 57-65 | `event_folders(path, recursive)` | Discover events from one JSON, one directory, or child directories |
-| 68-69 | `seconds_from_iso(ts)` | Convert ISO UTC timestamps into Unix seconds |
-| 72-228 | `analyze(folder, meta_path, out_root, args)` | All photometry, screening, plots, CSVs and event summary |
-| 231-277 | `main()` | Define CLI, validate select radii, iterate events, write summary CSV |
+| 1-23 | license header, imports and backend | Runtime dependencies; select headless plotting |
+| 26-40 | `load_crop(path, x, y, radius)` | Read a fixed-size image cutout centered on candidate position; reject edge cases and non-grayscale RGB |
+| 43-55 | `robust_std`, `is_finite`, `fmt` | Noise and status formatting helpers |
+| 58-66 | `event_folders(path, recursive)` | Discover events from one JSON, one directory, or child directories |
+| 69-70 | `seconds_from_iso(ts)` | Convert ISO UTC timestamps into Unix seconds |
+| 73-233 | `analyze(folder, meta_path, out_root, args)` | All photometry, screening, plots, CSVs and event summary |
+| 236-419 | `gif_palette`, `gif_font`, `read_frame`, `padded_crop`, `to_levels`, `gif_label`, `save_gif`, `make_gifs` | Optional animated GIFs (`--gif`): see section 7.1 |
+| 422-529 | `main()` | Define CLI (including the `--gif` option group), validate radii and GIF options, iterate events, write summary CSV |
 
 The high-level control flow is:
 
@@ -202,6 +203,8 @@ For each event, the default output folder is `<event_folder>/photometry/`. With 
 | `lightcurve.png` | Multiple aperture difference-DN light curves (default radii 2/3/5 px) |
 | `template_lightcurve.png` | Time series of matched-trigger template amplitude (trigger = 1) |
 | `difference_crops.png` | Up to four fixed-stretch panels: frame before trigger, trigger, immediately next frame, subsequent frame when present |
+| `cutout.gif` | With `--gif cutout` or `both`: animated zoom around the trigger (section 7.1) |
+| `full.gif` | With `--gif full` or `both`: animated whole frame with the trigger circled (section 7.1) |
 | `lunar_flash_summary.csv` | Batch-level event metrics, assessment and output folder; saved at CLI input folder (or its parent when a JSON was passed), unless `--output` supplied |
 
 If all events fail `--only-consecutive` (or all encounter errors), the batch summary is not written. Failed events print to standard error; the process returns a nonzero exit status if any per-event exception occurred.
@@ -209,6 +212,24 @@ If all events fail `--only-consecutive` (or all encounter errors), the batch sum
 **Caveat:** With `--output ROOT`, event outputs are keyed by **event folder basename**, not their full relative path. If two different category directories contain event folders with the same name, outputs can overwrite each other. Consider changing this naming rule before large unattended batch processing.
 
 The summary field names `trigger_ap3_DN`, `next_ap3_DN`, and related fields retain the `ap3` spelling even if 3 px was omitted from `--apertures` and the primary aperture changed. This can mislead downstream readers.
+
+### 7.1 Animated GIFs (`--gif`)
+
+`make_gifs()` runs inside `analyze()` after the PNG plots, so an event skipped by `--only-consecutive` gets no GIF. It uses the same frame list, trigger index `ti`, next-frame index `ni` and relative times `t_ms` as the photometry.
+
+- **Frames:** all available frames, or `--gif-before` / `--gif-after` frames around the trigger. Each frame lasts `--gif-interval` ms; the trigger and the next frame last `--gif-hold` ms (default 4 × interval).
+- **Palette:** a fixed 256-entry palette (252 grey levels, a yellow marker colour, white text, a black label band), so frames need no colour quantisation and no dithering. `to_levels()` maps image counts to that grey ramp through a linear stretch, an optional gamma (`v^(1/gamma)`), and `--gif-*-levels` grey steps.
+- **`cutout.gif`:**
+  - **Pixels:** `padded_crop()` reads a (2r+1)² cut-out around the rounded trigger position. Parts outside the frame are filled with the frame median, so events near an edge still animate.
+  - **Mode:** `difference` subtracts the per-pixel median of the frames, excluding the trigger and next frame (the same exclusion rule as the photometry baseline).
+  - **Stretch:** fixed for all frames. It is either `--gif-cutout-range`, or automatic from the median and MAD noise of frames more than one frame away from the trigger: background − 4σ to background + 30σ (`faint`), or up to 60 % of the trigger peak if higher (`peak`).
+  - **Output:** enlarged with nearest-neighbour sampling to `--gif-cutout-size`; the trigger frame is outlined.
+- **`full.gif`:**
+  - **Stretch:** set by percentiles (`--gif-full-range`) of the trigger frame, applied to every frame.
+  - **Scaling:** frames are resampled in floating point (box filter when shrinking) *before* quantisation. This averages noise, so fewer grey levels really compress (about 2.7 MB instead of 6.3 MB for the 21-frame, 1864-px-wide example at 800 px).
+  - **Marker:** a circle of `--gif-marker-radius` native pixels.
+- **Labels:** sequence number, `t_ms` relative to the trigger (the same timing model as the plots), and host-arrival UTC when available.
+- **Use:** GIFs are display products; never measure on them.
 
 ## 8. Command-line reference
 
@@ -225,6 +246,7 @@ The summary field names `trigger_ap3_DN`, `next_ap3_DN`, and related fields reta
 | `--display-radius N` | `13` | Difference-panel cutout half-width |
 | `--threshold Z` | `3` | Minimum next-frame z for both estimators |
 | `--only-consecutive` | off | Suppress event files unless both next-frame tests pass |
+| `--gif cutout\|full\|both` and `--gif-…` | off | Animated GIFs; all options are listed in the [analysis user guide](analysis-guide.md#animated-gifs) |
 
 CLI validation enforces aperture radii below the inner annulus, outer annulus below crop radius, and display radius below crop radius. Not all invalid `template-radius` values are validated at argument-parsing time, so check custom radii carefully.
 
@@ -263,7 +285,7 @@ To reduce false positives, check for cosmic rays, hot pixels, satellite trails, 
 
 Suggested change points:
 
-- **New diagnostic images or timestamped cutouts:** after `diffs` is computed in `analyze()`, near the `difference_crops.png` block. Export each `D_k` or original crop as a separate PNG; include `frames[].utc` as a display label only after clearly labeling it *host arrival UTC*. Keep display stretch fixed across frames and retain native source PNGs.
+- **New diagnostic images:** after `diffs` is computed in `analyze()`, near the `difference_crops.png` block (where `make_gifs()` is also called). Label `frames[].utc` as *host arrival UTC*, keep the display stretch fixed across frames, and retain native source PNGs.
 - **Better background model:** replace `baseline` and `ann_offset` calculations, but keep the trigger/next-frame exclusion and compare science outputs against a fixed fixture before deployment.
 - **Subpixel alignment / tracking:** add per-frame registration before measuring `apertures` or `amp`. Any resampling alters noise covariance; do not silently treat resulting z-scores as independent measurements.
 - **True uncertainty estimates:** replace `robust_std()` with an explicitly named estimator, and check whether Poisson noise, detector gain/read noise, covariance, and small sample counts require a different model.
@@ -283,6 +305,13 @@ cd analysis
 python -m unittest discover -s tests -v
 ```
 
-The tests (`analysis/tests/test_photometry.py`) generate temporary synthetic `event.json` + PNG frames and run the actual CLI. They cover: a two-frame flash (possible residual, all output files, trigger template amplitude = 1), a single-frame pulse, `--only-consecutive` filtering and the batch summary, a missing next frame, 16-bit PNGs, and recursive discovery of category folders. Synthetic success confirms expected code paths but is not validation against real lunar impacts or camera calibration.
+The tests (`analysis/tests/test_photometry.py`) generate temporary synthetic `event.json` + PNG frames and run the actual CLI. They cover: a two-frame flash (possible residual, all output files, trigger template amplitude = 1), a single-frame pulse, `--only-consecutive` filtering and the batch summary, a missing next frame, 16-bit PNGs, and recursive discovery of category folders. For `--gif` they cover:
+
+- image sizes, frame counts and per-frame durations;
+- frame ranges, labels and looping;
+- native size and no upscaling of the full frame;
+- difference mode on 16-bit frames near the image edge;
+- no GIFs for events skipped by `--only-consecutive`;
+- rejection of invalid options. Synthetic success confirms expected code paths but is not validation against real lunar impacts or camera calibration.
 
 Preserve original `event.json`, raw PNG frames, the command line, and analysis script hash for each scientifically reported event. If you modify the algorithm, update output version metadata and rerun known negative and positive controls before comparing with older results.

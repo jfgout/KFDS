@@ -27,7 +27,8 @@ The application is **flat Python modules**, not an installable Python package. R
 | Module | Responsibility | Functions/classes to start with |
 |---|---|---|
 | `lunar_viewer.py` | Qt GUI, application state, threads, camera control, geometry workflow, manual editing, mount calibration, guiding, reports | `MainWindow`, `CameraThread`, `MoonDetectionThread`, `GeometryProbeWorker`, `ImageCanvas`, `main()` |
-| `camera_discovery.py` | Platform-specific discovery/loading of the ZWO native SDK | `load_asi_sdk`, `list_zwo_cameras` |
+| `camera_discovery.py` | Platform-specific loading of the ZWO SDK; listing of ZWO and QHY cameras and the `--camera` choice | `load_asi_sdk`, `find_cameras`, `select_camera`, `camera_factory` |
+| `qhy_camera.py` | QHYCCD cameras through QHY's SDK with ctypes, behind the part of python-zwoasi's `Camera` API that `CameraThread` uses | `QhyCamera`, `list_qhy_cameras`, `load_qhy_sdk` |
 | `robust_geometry.py` | **v3.28 default geometry.** Edge-polarity RANSAC limb circle (saturation-aware refit, silhouette containment) and photometric phase-model terminator, search boundary with horn/rotation clearance and last-light correction | `detect_lunar_geometry`, `fit_limb_circle`, `fit_terminator`, `search_boundary`, `shifted_curve` |
 | `lunar_reacquire.py` | **v3.28.** Whole-frame re-acquisition of a held/lost locked centre: fixed-radius limb fit + registration to the last confirmed frame must agree | `MoonReacquirer.attempt` |
 | `exposure_ladder.py` | **v3.28.** Exposure ladder (linear-prediction registration between brightness steps, learned gain law, limb-fit referee) and science-exposure template tracking with drift following | `register`, `ExposureRamp`, `SciencePositionTracker`, `independent_limb_center` |
@@ -61,7 +62,9 @@ The application is **flat Python modules**, not an installable Python package. R
 ## 3. Runtime architecture and data flow
 
 ```text
-ZWO native SDK  <-  zwoasi  <-  CameraThread (QThread)
+ZWO native SDK  <-  zwoasi.Camera ----------+
+                                             +--  CameraThread (QThread)
+QHY native SDK  <-  qhy_camera.QhyCamera ----+     (camera_factory chooses)
                                   |
           +-----------------------+--------------------------+
           |                       |                          |
@@ -80,7 +83,7 @@ ZWO native SDK  <-  zwoasi  <-  CameraThread (QThread)
         geometry proposal           real telescope motion
 ```
 
-- **`CameraThread`** owns the ZWO camera. It configures bin/ROI/format/exposure/gain/high-speed/cooling, loops on `camera.get_video_data`, timestamps each acquired frame at **host arrival**, and increments `frame_sequence`.
+- **`CameraThread`** owns the camera (a `zwoasi.Camera`, or a `qhy_camera.QhyCamera` with the same methods, from `camera_factory`). It configures bin/ROI/format/exposure/gain/high-speed/cooling, loops on `camera.get_video_data`, timestamps each acquired frame at **host arrival**, and increments `frame_sequence`.
 - **GUI preview** is emitted at approximately **up to 12 Hz**, optionally resized for display (not the science frames).
 - **Routine geometry** receives a camera preview about every **0.7 s** when Auto-find is not active; `MoonDetectionThread` retains only the newest pending preview, limiting processing backlog. The routine fitter is not run on every science frame.
 - **Auto-find geometry** temporarily sends preview pixels, acquisition settings and an operation token to `GeometryProbeWorker`. `MainWindow` owns the sweep/proposal state machine.
@@ -119,11 +122,13 @@ make_packet(             # flash_detection.make_packet
     adc_bit_depth,      # real camera ADC precision
     time.time(),        # host arrival timestamp, NOT exposure-midpoint UTC
     frame_sequence,     # monotonically increasing for received frames
-    camera_snapshot,    # dict of applied settings and sampled telemetry
+    camera_snapshot,    # dict of applied settings and sampled telemetry (shared by frames)
+    frame_meta=None,    # v3.29: this frame's own camera data, e.g. {'gps': {...}} from a
+                        # QHY174M-GPS (camera.last_frame_metadata); item 8, optional
 )
 ```
 
-`_decode()` uses `uint8` or `uint16` based on `is_raw16`. RAW16 full scale is decided from the data by `raw16_full_scale()` (right-aligned 2^ADC−1 vs. top-aligned 65535; undecided frames keep the right-aligned assumption). Use `_packet_nbytes()` rather than `len(packet[0])`. `_write_event()` saves full native-depth images; the analysis preview is separate. If changing the packet shape, update **all** producers/consumers and tests, and maintain backward compatibility for existing event readers where possible.
+`_decode()` uses `uint8` or `uint16` based on `is_raw16`. RAW16 full scale is decided from the data by `raw16_full_scale()` (right-aligned 2^ADC−1 vs. top-aligned 65535; undecided frames keep the right-aligned assumption). Use `_packet_nbytes()` rather than `len(packet[0])`. `_write_event()` saves full native-depth images; the analysis preview is separate. A packet's GPS block (`_frame_gps()`) becomes `frames[].gps` and `trigger_gps` in `event.json`. Readers must index packets (`packet[:7]`, `len(packet) > 7`); older 8-item packets remain valid. If changing the packet shape, update **all** producers/consumers and tests, and maintain backward compatibility for existing event readers where possible.
 
 ## 5. Geometry acquisition and the orange boundary
 
@@ -350,7 +355,12 @@ python tools/benchmark_geometry.py --count 60
 python tools/benchmark_pipeline.py --size 1504x1400
 python tools/flash_injection.py
 python tools/fake_camera_harness.py
+python tools/qhy_thread_check.py      # QHY: CameraThread on a real camera (or QHYCCD_LIB=stand-in)
 ```
+
+**Qt in the tests.** `tests/conftest.py` installs the Qt stand-in (`tools/qt_stub.py`, forced even when PySide6 is installed) before any test imports `lunar_viewer`. The tests rely on its semantics: a signal calls its slots at once in the emitting thread, and `QThread` is a plain Python thread. Real Qt would queue those calls for an event loop the tests don't run, so with PySide6 installed several tests used to fail or hang. Tests that need the real Qt (`test_qhy_camera`'s camera-thread checks, `test_start_dialog`) run it in a separate process.
+
+**Windows program.** `packaging/windows/` builds `KFDS.exe` (PyInstaller, entry point `detector/kfds_start.py`) and the installer (Inno Setup). See `packaging/windows/README.md`; the GitHub workflow `windows-release.yml` builds it for version tags.
 
 The bundled tests are plain pytest-style files (`test_*.py`). They exercise many **synthetic** geometry and tracking cases and some source-structure invariants; passing tests does **not** establish live ZWO/Ekos correctness. Developers should also run integration tests on saved **raw geometry ROI PNGs** and use a simulated/dummy mount backend before moving hardware.
 
@@ -392,9 +402,9 @@ The offline sample intentionally leaves `cx`, `cy`, `r` unspecified: they must b
 
 - Geometry fitting and classification remain experimental; lunar surface brightness, saturation and earthshine can defeat even a smooth phase-constrained curve.
 - The phase prior is **approximate** and not topocentric. The fitted orientation is camera-derived.
-- The camera backend is ZWO-only. Adding Player One/ToupTek is not a drop-in dependency swap; create a separate acquisition adapter with equivalent packet/telemetry contracts.
+- Camera backends: ZWO (`zwoasi`) and QHY (`qhy_camera.py`, an adapter with python-zwoasi's `Camera` methods and control numbers). Another brand (Player One, ToupTek…) can follow the QHY pattern: an adapter class, a listing function in `camera_discovery.find_cameras`, and a test against a stand-in SDK (`tools/fake_qhyccd.c`). The QHY adapter has no SDK dropped-frame counter (`counts_dropped_frames = False`).
 - The current code is monolithic at the GUI level, uses dictionaries rather than explicit typed contracts, and has some stale displayed version strings.
-- Camera arrival UTC is not precise exposure timing. ZWO SDK frame delivery latency is not separately estimated here.
+- Camera arrival UTC is not precise exposure timing. ZWO/QHY SDK frame delivery latency is not separately estimated here. QHY GPS cameras (QHY174M-GPS) carry exposure timestamps in the frame header; KFDS does not read them yet.
 - Automated tests are not a substitute for physical CEM70/Ekos guiding or multi-camera flash confirmation.
 - Some debug/geometry diagnostic PNGs are 8-bit **camera previews**, not full scientific RAW frames. Use `event.json` and actual event PNGs when analyzing detected flash photometry.
 

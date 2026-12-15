@@ -1,0 +1,12 @@
+# Exact packages for building the Windows program (a release must be reproducible).
+# Smaller variants of detector/requirements.txt: KFDS uses only QtCore/QtGui/QtWidgets
+# and no OpenCV windows. Change a version only after the whole test suite passes with it
+# (the GitHub workflow runs it before every build).
+numpy==2.2.6
+scipy==1.15.3
+opencv-python-headless==5.0.0.93
+PySide6-Essentials==6.12.1
+zwoasi==0.2.0
+pywin32==311; sys_platform == "win32"
+pyinstaller==6.22.3
+pytest==8.4.2

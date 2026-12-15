@@ -107,6 +107,8 @@ Example (from the synthetic demo; frame list shortened):
 | `analysis_frames_dropped_total` | int | Frames the analysis could not process since monitoring started (PC too slow). Not the same as camera/USB drops. |
 | `trigger_host_utc` | string | Host arrival time of the trigger frame |
 | `timestamp_note` | string | Reminder that times are **host arrival** times, not camera exposure times |
+| `frames[].gps` | object, optional | GPS cameras (QHY174M-GPS) only: the camera's own GPS-latched times for that frame: `start_utc` and `end_utc` (exposure start and end, ISO 8601, µs), `now_utc`, `exposure_us`, `state` (`on`, `searching`, `locking`, `locked`), `locked`, `sequence` (the camera's frame counter), `latitude`, `longitude`, `pps_count` (10 MHz clock ticks in the last GPS second, used to correct the clock's drift), the flag bytes, and `raw` (the 44-byte header as hex, for re-decoding). **Use these times only when `locked` is true.** |
+| `trigger_gps` | object, optional | The trigger frame's `start_utc`, `end_utc`, `exposure_us`, `state`, `locked` and `sequence` |
 
 **Camera**
 
@@ -120,6 +122,8 @@ Example (from the synthetic demo; frame list shortened):
 ### Timing caveat
 
 All `utc` values are taken with the PC clock when each frame **arrives** from the camera (`time.time()`), not when it was exposed. The offset includes USB transfer and driver latency, and the PC clock is only as good as its time synchronisation (use NTP or GPS). Measure your system's latency before using these timestamps for anything that needs better than roughly a frame of accuracy.
+
+With a **QHY174M-GPS**, each frame also carries the exposure start and end measured by the camera's GPS (`frames[].gps`), independent of the PC. The session report's `gps` block gives the fix, the share of locked frames and the typical delay between the end of an exposure and the frame's arrival at the PC (`arrival_delay_ms_median`), which is also a measurement of your system's latency. Verify the camera's timing once with the method your timing community uses (for example an LED/PPS test) before relying on it at the millisecond level.
 
 ## Using events in your own tools
 

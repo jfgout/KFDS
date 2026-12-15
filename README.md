@@ -6,7 +6,7 @@
 
 KFDS watches a high-frame-rate video stream of the Moon and looks for brief, point-like brightenings on the unilluminated part of the disk. These are the flashes produced when small meteoroids strike the lunar surface. It saves every candidate with the frames before and after it, labels it, and comes with a separate tool that measures each saved event.
 
-KFDS was first built around **KStars/Ekos**, hence the name, and integrates with it for mount control. KStars is **not required**: the detector runs with just a ZWO camera, and can also drive a mount through ASCOM.
+KFDS was first built around **KStars/Ekos**, hence the name, and integrates with it for mount control. KStars is **not required**: the detector runs with just a ZWO or QHY camera, and can also drive a mount through ASCOM.
 
 ![A real KFDS detection: the saturated sunlit crescent, the earthshine-lit dark side, and a flash candidate circled with a native-pixel zoom](docs/images/real_event_overview.png)
 
@@ -42,7 +42,7 @@ KFDS has two programs that work as a pipeline:
 
 ```mermaid
 flowchart LR
-    CAM["ZWO ASI camera<br/>(RAW8/RAW16 video)"] --> DET["KFDS detector<br/>detector/lunar_viewer.py"]
+    CAM["ZWO ASI or QHYCCD camera<br/>(RAW8/RAW16 video)"] --> DET["KFDS detector<br/>detector/lunar_viewer.py"]
     MOUNT["Mount<br/>(KStars/Ekos INDI or ASCOM, optional)"] <-. guide pulses .-> DET
     DET --> EV["Event folders<br/>event.json + PNG frames"]
     EV --> ANA["KFDS analysis<br/>analysis/lunar_flash_photometry.py"]
@@ -56,7 +56,7 @@ The two programs only share the event folder format, documented in [docs/event-f
 An impact flash is a **sudden, point-like brightening on the dark side** that fades within a few tens of milliseconds, often visible in only one or two video frames. Here is the event above, zoomed to native pixels:
 
 <p align="center">
-  <img src="docs/images/real_event_flash.gif" alt="Animated zoom of the 21 frames saved around the flash: a bright spot appears in one frame, is fainter in the next, then vanishes" width="246">
+  <img src="docs/images/real_event_cutout.gif" alt="Animated zoom of the 21 frames saved around the flash: a bright spot appears in one frame, is fainter in the next, then vanishes" width="246">
 </p>
 
 ![Raw-frame zooms: nothing in frame 3589; a bright compact spot in 3590; a faint spot at the same place 42 ms later in 3591; back to the background in 3592](docs/images/real_event_zoom_sequence.png)
@@ -105,13 +105,14 @@ The next frame keeps about 15–18 % of the trigger's light, **15.8 σ** above t
   - **Template amplitude:** matched to the trigger's own shape.
 - **Next-frame residual test:** a flash that is still visible in the following frame is screened with two estimators.
 - **Outputs:** fixed-stretch difference images, a CSV per event, and a batch summary (see [What a flash looks like](#what-a-flash-looks-like)).
+- **Animated GIFs (optional):** a zoom around the flash and/or the whole frame, with frame numbers and times, at the size and speed you choose (`--gif`). The animation above was made this way.
 
 ## Important: what a candidate is and is not
 
 > [!WARNING]
 > A `strong_candidate` is a **screening label, not a confirmed lunar impact.** Cosmic rays, hot pixels, satellites, glints and camera artefacts can all produce candidates. A flash is usually considered confirmed only when it is seen **simultaneously by an independent second telescope** (ideally at another site) and checked by eye.
 
-- **Timestamps are host arrival times** (when the PC received each frame), not camera exposure times. Calibrate your system's latency before using them for precise timing.
+- **Timestamps are host arrival times** (when the PC received each frame), not camera exposure times. Calibrate your system's latency before using them for precise timing. With a QHY174M-GPS, every saved frame also carries the exposure start/end measured by the camera's GPS.
 - **Photometry is in PNG digital numbers**, not calibrated flux or magnitudes.
 - **Guiding moves real hardware.** Learn the program's **STOP TRACKING / MOUNT** button and your mount's own emergency stop. Watch the first minutes of any new guiding setup.
 
@@ -119,7 +120,7 @@ The next frame keeps about 15–18 % of the trigger's light, **15.8 σ** above t
 
 **Hardware**
 
-- A telescope and a **ZWO ASI camera** (the camera family supported today). A fast camera with a small region of interest gives the best frame rates.
+- A telescope and a **ZWO ASI or QHYCCD camera**. A fast camera with a small region of interest gives the best frame rates.
 - Optional: a mount controlled by **KStars/Ekos (INDI)** on Linux, or by **ASCOM** (Alpaca on any OS, COM on Windows).
 - A PC: KFDS is designed to run on a basic fanless Linux mini-PC.
 
@@ -129,7 +130,7 @@ The next frame keeps about 15–18 % of the trigger's light, **15.8 σ** above t
 |---|---|---|
 | Python | 3.10+ (64-bit) | 3.8+ |
 | Packages | `numpy`, `opencv-python`, `PySide6`, `zwoasi`, `scipy` | `numpy`, `Pillow`, `matplotlib` |
-| Other | ZWO ASI SDK library (`libASICamera2`); optionally KStars/Ekos or an ASCOM driver | none |
+| Other | ZWO ASI SDK library (`libASICamera2`) or QHY SDK library (`libqhyccd`); optionally KStars/Ekos or an ASCOM driver | none |
 | Tested on | Linux (with KStars/Ekos) | Linux; should run anywhere Python runs |
 
 Windows and macOS are supported at source level for the detector but are less tested. See [docs/installation.md](docs/installation.md).
@@ -144,14 +145,17 @@ source ~/venvs/kfds/bin/activate
 python -m pip install -r detector/requirements.txt -r analysis/requirements.txt
 ```
 
-**Run the detector** (camera connected, ZWO SDK installed):
+**Windows, without the command line:** download `KFDS-<version>-setup.exe` from the *Releases* page, install the camera's driver and SDK, run the installer, and start *KFDS Lunar Flash Detector*. A start window lets you choose the camera and options ([details](packaging/windows/README.md)).
+
+**Run the detector** (camera connected, ZWO or QHY SDK installed):
 
 ```bash
 export ZWO_ASI_LIB=/path/to/libASICamera2.so    # only if the SDK is not found automatically
+export QHYCCD_LIB=/path/to/libqhyccd.so          # QHY cameras: the same
 python detector/lunar_viewer.py
 ```
 
-Useful start-up options: `--camera 0`, `--bin 1|2`, `--width W --height H` (initial ROI), `--preview-fps 5` (lighter display on small PCs) and `--analysis-threads 2`.
+Useful start-up options: `--camera 0` (or `--camera qhy`, `--camera zwo:1`…), `--bin 1|2`, `--width W --height H` (initial ROI), `--preview-fps 5` (lighter display on small PCs) and `--analysis-threads 2`.
 
 **Analyse a night of events** (the detector writes them to `lunar_events/` by default):
 
@@ -186,7 +190,7 @@ The full walkthrough is in the [detector user guide](docs/detector-guide.md).
 
 | Document | For |
 |---|---|
-| [Installation](docs/installation.md) | Python environment, ZWO SDK, KStars/Ekos and ASCOM setup, small-PC tips |
+| [Installation](docs/installation.md) | Python environment, ZWO and QHY SDKs, KStars/Ekos and ASCOM setup, small-PC tips |
 | [Example: a real detection](docs/example-detection.md) | One real event from the telescope to the analysis, and how to read it |
 | [Detector user guide](docs/detector-guide.md) | Every control, the observing workflow, status messages, troubleshooting |
 | [Analysis user guide](docs/analysis-guide.md) | Running the photometry, reading its plots and verdicts |
@@ -245,12 +249,13 @@ KFDS is free software: you can redistribute it and/or modify it under the terms 
 
 In short: you may use KFDS for any purpose, study and change it, and share it, including modified versions. If you distribute KFDS or software based on it, you must do so under the same license and make the source code available.
 
-The ZWO ASI SDK is not part of KFDS and is not distributed with it; it is downloaded separately from ZWO under ZWO's own terms.
+The ZWO ASI SDK and the QHYCCD SDK are not part of KFDS and are not distributed with it; they are downloaded separately from ZWO and QHYCCD under their own terms.
 
 ## Acknowledgements
 
 - [KStars/Ekos](https://kstars.kde.org/) and [INDI](https://www.indilib.org/): the observatory control software KFDS was first built around.
 - ZWO for the ASI camera SDK, and the [`zwoasi`](https://github.com/python-zwoasi/python-zwoasi) Python bindings.
+- QHYCCD for the QHY camera SDK; INDI's QHY driver was the reference for the SDK's live-video call sequence.
 - [OpenCV](https://opencv.org/), [NumPy](https://numpy.org/), [SciPy](https://scipy.org/), [Qt for Python (PySide6)](https://doc.qt.io/qtforpython/), [Matplotlib](https://matplotlib.org/) and [Pillow](https://python-pillow.org/).
 - The code was developed with the help of AI coding assistants (ChatGPT and Claude), with design, field testing and validation at the telescope by the author.
 

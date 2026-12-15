@@ -1,6 +1,6 @@
 # KFDS Detector — User Guide
 
-**Audience:** observers using a ZWO ASI camera to monitor the unilluminated part of the Moon for possible impact flashes.
+**Audience:** observers using a ZWO ASI or QHYCCD camera to monitor the unilluminated part of the Moon for possible impact flashes.
 **Program:** `detector/lunar_viewer.py` (detector version 3.28; the window title still reads *Lunar Flash Viewer*, the detector's former name).
 **Status:** experimental candidate detector. A saved *strong candidate* is **not** a confirmed lunar impact.
 
@@ -11,7 +11,7 @@
 
 ### First night checklist
 
-1. Install the packages and the ZWO SDK ([installation guide](installation.md)); run `python detector/lunar_viewer.py`.
+1. Install the packages and your camera's SDK, ZWO or QHY ([installation guide](installation.md)); run `python detector/lunar_viewer.py`.
 2. Draw an ROI around the whole Moon; set an exposure that shows the sunlit limb with little clipping.
 3. **Auto-find Moon geometry** → check the red circle and orange line → **Accept proposed geometry and lock**.
 4. Raise exposure/gain to your science settings (the exposure ladder carries the geometry up).
@@ -21,7 +21,7 @@
 
 ## 1. What the software does
 
-The program acquires frames from a ZWO ASI camera, displays a live Moon preview, estimates the lunar disk and a conservative boundary around the illuminated hemisphere, and monitors the remaining dark lunar region for sudden localized brightening. It can save a candidate with frames from before and after the trigger. An optional mount interface can calibrate short directional motions and attempt gentle drift correction.
+The program acquires frames from a ZWO ASI or QHYCCD camera, displays a live Moon preview, estimates the lunar disk and a conservative boundary around the illuminated hemisphere, and monitors the remaining dark lunar region for sudden localized brightening. It can save a candidate with frames from before and after the trigger. An optional mount interface can calibrate short directional motions and attempt gentle drift correction.
 
 The interface uses four important visual elements:
 
@@ -39,7 +39,7 @@ The interface uses four important visual elements:
 ### Requirements
 
 - Python 3.10+ recommended (64-bit), with packages in `detector/requirements.txt`: `numpy`, `opencv-python`, `PySide6`, `zwoasi`, and `scipy`.
-- ZWO ASI camera with appropriate USB drivers and the **native ZWO SDK** library. The Python `zwoasi` package does not replace this SDK.
+- ZWO ASI camera with appropriate USB drivers and the **native ZWO SDK** library (the Python `zwoasi` package does not replace this SDK), or a QHYCCD camera with QHY's drivers and SDK library (`libqhyccd` / `qhyccd.dll`, see the [installation guide](installation.md#qhyccd-sdk)).
 - Optional: KStars/Ekos with D-Bus and INDI on Linux, or an ASCOM Alpaca server / Windows ASCOM COM driver for mount control.
 - Adequate storage for native-depth image sequences; a small ROI is usually desirable for high frame rates and manageable event buffers.
 
@@ -71,7 +71,7 @@ python detector/lunar_viewer.py --preview-fps 5 --analysis-threads 2   # small f
 
 `--preview-fps` sets only the on-screen preview rate (default 12); the camera and the flash analysis still run at the full capture rate. `--analysis-threads` limits OpenCV's worker threads (default: OpenCV's choice).
 
-`--camera` chooses a ZWO camera by index; omit it to auto-select the only camera or see a chooser if multiple are connected. `--bin` accepts `1` or `2`. `--width` and `--height` must be specified together; by default the program starts with the full sensor. The exact available bin modes and RAW16 support depend on the camera.
+`--camera` chooses the camera: a number (position among all cameras found, ZWO first), `zwo`, `qhy`, `zwo:N`, `qhy:N` or `qhy:<camera id>`; omit it to auto-select the only camera or see a chooser if multiple are connected. `--bin` accepts `1` or `2`. `--width` and `--height` must be specified together; by default the program starts with the full sensor. The exact available bin modes and RAW16 support depend on the camera.
 
 ## 3. The main controls
 
@@ -80,7 +80,8 @@ python detector/lunar_viewer.py --preview-fps 5 --analysis-threads 2   # small f
 | Camera | **Exposure**, **Gain** | Balance visible lunar limb for geometry fitting against science settings for flash monitoring. Changes temporarily invalidate center evidence. |
 | Camera | **Camera bit depth** | RAW8 or camera-supported RAW16 container; event frames are saved at the acquisition depth. |
 | Camera | **Sensor binning** | Bin1 or Bin2 where supported. **Changing binning invalidates geometry and mount pixel calibration.** |
-| Camera | **High-speed sensor readout** | Requests high-speed mode if supported; SDK readback confirms actual state. |
+| Camera | **GPS** (QHY174M-GPS only) | *GPS: locked (…% of frames locked) \| delay to PC … ms*: the camera's GPS state, and how long frames take to reach the PC after their exposure ends. Green when locked. Saved events carry the GPS exposure times of every frame. |
+| Camera | **High-speed sensor readout** | ZWO cameras: requests high-speed mode if supported; SDK readback confirms actual state. Unavailable with QHY cameras (use `--qhy-usb-traffic`). |
 | Camera | **Cooler**, **Target temperature** | Active only if supported. Temperature and cooler-power telemetry are sampled periodically, not per exposure. |
 | Camera/display | **Select ROI (drag)**; **Full sensor / Reset ROI** | Crop readout for better speed. ROI is aligned to camera constraints; at unchanged binning, previous mount pixel scale can be retained, but lunar center must be reacquired. |
 | Display | **Zoom** and **Fit** | Display only; does not change native ROI pixels. |
@@ -169,7 +170,7 @@ The live search mask also excludes small static bright spots on the night side (
 
 - Use an ROI that contains the whole Moon and little else, and RAW8 unless you need RAW16. Analysis cost scales with the searched dark-side area, and USB/SDK cost with the ROI.
 - Start with `--preview-fps 5`. Close other programs that use the CPU.
-- Watch **analysis drops** (analysis could not keep up) separately from **SDK drops** (USB/camera). If analysis drops rise, reduce the ROI or the capture rate. If SDK drops rise, check USB and the high-speed readout setting.
+- Watch **analysis drops** (analysis could not keep up) separately from **SDK drops** (USB/camera). If analysis drops rise, reduce the ROI or the capture rate. If SDK drops rise, check USB and the high-speed readout setting. (QHY's SDK does not count dropped frames: *SDK drops: n/a*.)
 - Lock the geometry for the observing run: in locked mode the search mask is translated rather than refitted, which is the cheapest mode.
 - RAW16: the program detects whether the camera's ADC bits are right- or top-aligned in the 16-bit word. Check once that the RAW16 preview looks like the RAW8 preview.
 
@@ -205,7 +206,7 @@ On a normal application close, a `session_*.json` report records camera acquisit
 | Symptom | Likely cause / check |
 |---|---|
 | `ModuleNotFoundError: PySide6` | Activate your virtual environment (e.g. `~/venvs/kfds`) and install the package with `python -m pip install -r detector/requirements.txt`. Verify `which python`. |
-| No camera or SDK failure | Check `ZWO_ASI_LIB`, USB cable/USB permissions, ZWO driver, and whether another application owns the camera. |
+| No camera or SDK failure | Check `ZWO_ASI_LIB` (ZWO) or `QHYCCD_LIB` (QHY), USB cable/USB permissions, the camera driver (and QHY firmware on Linux), and whether another application owns the camera. |
 | Geometry is a straight orange line | Unverified **manual template**, not a detected terminator. Acquire a minimally clipped reference and re-run Auto-find. |
 | Orange line overlaps bright terrain | Lower exposure for fit, adjust left/right horn locally, increase margin only if necessary, and examine science exposure after restoring it. |
 | Full Moon or near new Moon fit refused | The automatic phase model rejects illumination fractions near 0% and 100%; the terminator geometry is ill-constrained. |

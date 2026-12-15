@@ -6,6 +6,7 @@ It is a **screening tool**: it produces measurements and plots to help you decid
 
 - [Quick start](#quick-start)
 - [What you get](#what-you-get)
+- [Animated GIFs](#animated-gifs)
 - [Reading the results](#reading-the-results)
 - [Recommended workflow](#recommended-workflow)
 - [Options](#options)
@@ -25,6 +26,10 @@ python analysis/lunar_flash_photometry.py lunar_events/strong_candidate/20261202
 # a whole night: the detector's category folders contain the event folders,
 # so use --recursive
 python analysis/lunar_flash_photometry.py lunar_events --recursive \
+    --output lunar_flash_photometry_results
+
+# also make animations: a zoom around the flash and the whole frame
+python analysis/lunar_flash_photometry.py lunar_events --recursive --gif both \
     --output lunar_flash_photometry_results
 
 # keep detailed outputs only for events with a significant next-frame signal
@@ -56,6 +61,7 @@ For each event, a folder (`<event>/photometry/`, or `<output>/<event-folder-name
 | `lightcurve.png` | Brightness through each aperture (default radii 2, 3 and 5 px) versus time |
 | `template_lightcurve.png` | How much of the trigger's own spatial pattern is present in each frame (trigger = 1) |
 | `difference_crops.png` | Small background-subtracted cut-outs of the frame before, the trigger, the next frame and the one after, all with the same display stretch |
+| `cutout.gif`, `full.gif` | Only with `--gif`: animations of the zoom around the trigger and of the whole frame (see [Animated GIFs](#animated-gifs)) |
 
 Plus one `lunar_flash_summary.csv` for the whole batch, with one row per saved event.
 
@@ -66,6 +72,64 @@ Plus one `lunar_flash_summary.csv` for the whole batch, with one row per saved e
 ![Template light curve of a real candidate](images/real_event_template_lightcurve.png)
 
 <sub>Real candidate of 2026-11-18 (not independently confirmed): the flash in frame 3590 is still visible, at about 15 % of its brightness, in frame 3591. The [worked example](example-detection.md) goes through these plots in detail.</sub>
+
+## Animated GIFs
+
+Add `--gif cutout`, `--gif full` or `--gif both` to write animations of each event, next to its plots:
+
+| File | Shows |
+|---|---|
+| `cutout.gif` | A zoom around the trigger position, enlarged without smoothing so individual pixels stay visible. The trigger frame is outlined in yellow. |
+| `full.gif` | The whole saved frame, scaled to the width you choose, with a yellow circle at the trigger position |
+
+Each frame is labelled with its sequence number, its time relative to the trigger, and its host arrival time in UTC. The trigger frame and the frame after it are shown longer than the others, so a one- or two-frame flash is easy to catch. All frames of a GIF use the same display stretch, so brightness changes are real.
+
+![Animated zoom of a real candidate](images/real_event_cutout.gif)
+
+Examples:
+
+```bash
+# both animations with the defaults (300 px cut-out, 800 px wide full frame, 200 ms per frame)
+python analysis/lunar_flash_photometry.py EVENT_FOLDER --gif both
+
+# a larger, slower zoom of 3 frames before to 5 after, held 1.5 s on the trigger
+python analysis/lunar_flash_photometry.py EVENT_FOLDER --gif cutout \
+    --gif-cutout-size 480 --gif-cutout-radius 15 --gif-interval 400 --gif-hold 1500 \
+    --gif-before 3 --gif-after 5
+
+# a small whole-frame animation for a forum post, brightening the earthshine
+python analysis/lunar_flash_photometry.py EVENT_FOLDER --gif full \
+    --gif-full-width 500 --gif-full-levels 32 --gif-gamma 2
+
+# background-subtracted zoom (the same subtraction as the photometry)
+python analysis/lunar_flash_photometry.py EVENT_FOLDER --gif cutout --gif-cutout-mode difference
+```
+
+| Option | Default | What it does |
+|---|---|---|
+| `--gif cutout\|full\|both` | off | Which animations to write |
+| `--gif-interval MS` | `200` | Display time of each frame, in milliseconds (minimum 20) |
+| `--gif-hold MS` | 4 × interval | Display time of the trigger and the next frame |
+| `--gif-before N`, `--gif-after N` | all saved | Frames before / after the trigger to include |
+| `--gif-loop N` | `0` | Number of repetitions; 0 = forever |
+| `--gif-gamma G` | `1.0` | Display gamma; values above 1 brighten faint detail such as earthshine |
+| `--gif-no-labels` | off | No frame number or time |
+| `--gif-no-marker` | off | No yellow outline (cut-out) or circle (full frame) |
+| `--gif-cutout-radius PX` | `20` | Half-width of the zoom in native pixels (the zoom is 2×PX+1 pixels wide) |
+| `--gif-cutout-size PX` | `300` | Width and height of the zoom image in the GIF |
+| `--gif-cutout-mode raw\|difference` | `raw` | Raw frames, or frames minus the median background |
+| `--gif-cutout-range LO HI` | automatic | Fixed display range in image counts |
+| `--gif-cutout-auto faint\|peak` | `faint` | Automatic range: `faint` shows faint residuals (the trigger may saturate on screen); `peak` keeps more of the trigger's peak visible |
+| `--gif-cutout-levels N` | `252` | Grey levels in the zoom (2–252) |
+| `--gif-full-width PX` | `800` | Width of the whole-frame GIF (height follows); 0 = native size |
+| `--gif-full-upscale` | off | Allow a width larger than the native frame |
+| `--gif-full-levels N` | `64` | Grey levels in the whole-frame GIF (2–252) |
+| `--gif-full-range PLO PHI` | `1 99.5` | Display range as percentiles of the trigger frame |
+| `--gif-marker-radius PX` | `30` | Radius of the trigger circle, in native pixels |
+
+**File size.** GIF compresses noisy video poorly. The whole-frame animation is the large one: for the 21-frame example above it is about 2.7 MB at the default 800 px and 64 grey levels, 1.3 MB at 640 px with 48 levels, and about 6 MB at native size. To make it smaller, reduce `--gif-full-width`, `--gif-full-levels` or the number of frames (`--gif-before` / `--gif-after`). Cut-outs are small (a few hundred kB).
+
+GIFs are display products: measure on the original PNG frames, never on the GIFs.
 
 ## Reading the results
 
@@ -108,6 +172,7 @@ The analysis subtracts a background built from the **other** frames of the event
 | `--display-radius N` | `13` | Half-size of the difference-crop panels |
 | `--threshold Z` | `3` | Minimum next-frame significance for both estimators |
 | `--only-consecutive` | off | Only write plots/CSV (and summary rows) for events that pass the next-frame test; all events are still reported in the terminal |
+| `--gif …` | off | Animated GIFs; options in [Animated GIFs](#animated-gifs) |
 
 The radii must satisfy: aperture < annulus inner < annulus outer < crop radius, and display radius < crop radius.
 

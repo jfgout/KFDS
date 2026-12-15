@@ -2,7 +2,40 @@
 
 Release notes for KFDS. Version numbers are the **detector** version, which continues the numbering of *Lunar Flash Viewer*, the detector's former name. Paths such as `tools/…` or `robust_geometry.py` in these notes are relative to `detector/`.
 
-The analysis tool (`analysis/lunar_flash_photometry.py`) is unchanged since its November 19, 2026 version, apart from its license header. Since the repository was created, it has its own tests in `analysis/tests/`.
+The analysis tool's photometry (`analysis/lunar_flash_photometry.py`) is unchanged since its November 19, 2026 version; it has since gained a license header and the optional `--gif` animations. Since the repository was created, it has its own tests in `analysis/tests/`.
+
+## Detector 3.29 — December 2026
+
+QHY cameras, GPS time stamps, a Windows installer, and tests that run with PySide6 installed.
+
+- **QHYCCD cameras** are supported in addition to ZWO ASI (`detector/qhy_camera.py`, QHY's own SDK through ctypes; no new Python package). The acquisition loop, flash detection, guiding, event files and session reports are the same code for both brands: `QhyCamera` offers the part of python-zwoasi's `Camera` API that `CameraThread` uses.
+- **`--camera`** now chooses among all connected cameras: a number (ZWO cameras first, so existing `--camera N` keeps its meaning when only ZWO cameras are connected), `zwo`, `qhy`, `zwo:N`, `qhy:N` or `qhy:<camera id>`. The chooser lists both brands.
+- **QHY options:** `--qhy-offset`, `--qhy-usb-traffic`, `--qhy-read-mode`. The camera's default offset is applied so the dark sky isn't clipped at zero.
+- **Dropped frames:** the QHY SDK does not count them; the window shows *SDK drops: n/a* and the session report `null` (not 0). The session report's `camera` block gains `camera_sdk` (`ZWO` or `QHY`).
+- **Tests:** `tests/test_qhy_camera.py` compiles a stand-in QHY SDK (`tools/fake_qhyccd.c`, same C signatures as `qhyccd.h`) and checks the ctypes binding, the call order, ROI/binning/format, the cooler, and the real `CameraThread` loop (`tools/qhy_thread_check.py`, also usable with a real camera). Not yet tested on a physical QHY camera.
+- **GPS time stamps (QHY174M-GPS):** the camera's GPS header is turned on and decoded for every frame: exposure start and end, GPS state, position, and the PPS clock count (used to correct the camera clock's drift). Each saved frame gets `frames[].gps` in `event.json`, plus `trigger_gps` for the trigger. The session report gains a `gps` block: share of locked frames, last fix, and the delay from exposure end to arrival at the PC. The window shows the GPS state. The 44 header bytes are replaced by the pixels just below them before analysis. `--qhy-gps auto|on|off`. Packets gain an optional 9th item, per-frame camera data; 8-item packets remain valid.
+- **Start window** (`--start-dialog`, always for the Windows program): camera list for both brands, *Locate the … SDK* buttons, binning, start-up ROI, preview rate, analysis threads and QHY options, all remembered.
+- **Windows program and installer** (`packaging/windows/`): PyInstaller recipe (`KFDS.exe`, entry point `detector/kfds_start.py`, which logs to `%LOCALAPPDATA%\KFDS\logs`), Inno Setup installer (per-user, no administrator rights needed), build script, pinned build packages, icon, and a GitHub workflow that builds the installer for version tags.
+- **Tests with PySide6 installed:** `tests/conftest.py` now always installs the Qt stand-in (`qt_stub.install(force=True)`). With the real PySide6 installed, five test files used to fail at start-up (`KeyError: 'PySide6.QtCore'`) and one test failed; a whole-suite run could hang. All 198 tests now pass in one run (about 2 minutes).
+- **Same Moon fit on every computer** (`robust_geometry._edge_points`): the 6,000 strongest edge points were chosen with `np.argpartition`, whose output order depends on the CPU (numpy picks SIMD kernels at run time). The limb RANSAC draws points by index, so the same frame gave different fits on different computers: on a Windows PC, `test_partial_moon_and_jumps_v328` failed twice (wrong circle, 60° of limb). The points are now ranked by the exact integer gradients Canny uses, with a stable sort and in image order; the ranking of candidate circles is stable too. This also fixed `test_exposure_ladder_v328`'s failure with OpenCV 5.1 (a 1-DN rendering difference had changed the kept points and their order). `tools/diagnose_platform.py` fingerprints each stage of the fit, to compare two computers.
+- **Note:** for a given frame, the limb fit still depends on the RANSAC draw: on the partial-Moon test frame, about 1 point order in 30 fails. Routine detection and Auto-find combine several frames, which absorbs single-frame failures.
+
+## Analysis tool — animated GIFs (December 2026)
+
+- **New option:** `--gif cutout|full|both` writes `cutout.gif` (an enlarged zoom around the trigger) and/or `full.gif` (the whole frame with the trigger circled) next to each event's plots. It is not written for events skipped by `--only-consecutive`.
+- **Frame labels:** sequence number, time relative to the trigger and host UTC. The trigger and next frame are held longer, with the same display stretch for every frame.
+- **Size options:**
+  - `--gif-cutout-radius`, `--gif-cutout-size`
+  - `--gif-full-width`, `--gif-full-upscale`
+  - `--gif-cutout-levels`, `--gif-full-levels` (fewer grey levels give smaller files)
+- **Timing and frame options:** `--gif-interval`, `--gif-hold`, `--gif-before`, `--gif-after`, `--gif-loop`.
+- **Display options:**
+  - `--gif-gamma`, `--gif-cutout-range`, `--gif-cutout-auto`, `--gif-full-range`
+  - `--gif-cutout-mode raw|difference`
+  - `--gif-no-labels`, `--gif-no-marker`, `--gif-marker-radius`
+- **Near the frame edge:** cut-outs are padded, so events close to the edge still animate.
+- **Whole-frame GIFs:** frames are resampled before quantisation, which more than halves the file size.
+- **Photometry:** results are unchanged. Six new tests are in `analysis/tests/`, and the documentation's animations are now made with this option.
 
 ## Repository (KFDS) — December 2026
 

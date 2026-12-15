@@ -33,13 +33,21 @@ Activate the environment (`source …/bin/activate`) every time you open a new t
 
 ## 3. Detector
 
+### Windows: the installer (no command line)
+
+Windows users can install KFDS from `KFDS-<version>-setup.exe` (the repository's *Releases* page) instead of setting up Python: install the camera's driver and SDK, run the installer, then start *KFDS Lunar Flash Detector* from the Start menu. A start window lists the cameras and remembers the options. Details, and how to build the installer: [`packaging/windows/README.md`](../packaging/windows/README.md).
+
+The rest of this page is the Python installation, for Linux, macOS, Windows users who prefer it, and development.
+
 ### Python packages
 
 ```bash
 python -m pip install -r detector/requirements.txt
 ```
 
-This installs `numpy`, `opencv-python`, `PySide6` (Qt GUI), `zwoasi` (camera bindings) and `scipy`. Python 3.10 or newer (64-bit) is recommended.
+This installs `numpy`, `opencv-python`, `PySide6` (Qt GUI), `zwoasi` (camera bindings) and `scipy`. Python 3.10 or newer (64-bit) is recommended. `zwoasi` is needed for QHY cameras too (only its constants are used then; it does not need the ZWO SDK).
+
+KFDS works with **ZWO ASI** and **QHYCCD** cameras. Install the SDK of your camera's brand (or both).
 
 ### ZWO ASI SDK
 
@@ -66,7 +74,35 @@ sudo udevadm control --reload-rules && sudo udevadm trigger
 
 Then unplug and reconnect the camera.
 
-**Only one program can own the camera.** If KStars/Ekos is running, make sure its CCD/camera driver is **not** connected to the camera that KFDS uses (KStars can still run for the mount).
+### QHYCCD SDK
+
+KFDS uses QHY's native SDK library directly (`detector/qhy_camera.py`, no extra Python package).
+
+1. Install QHY's SDK and drivers for your system:
+   - Linux: QHY's Linux SDK (run its `install.sh`), or the `libqhy` package if you use the INDI packages for Ubuntu. Either one installs `libqhyccd.so`, the camera firmware and the udev rules. Then unplug and reconnect the camera.
+   - Windows: QHY's *All-in-One* driver package (drivers) and the Windows SDK (`qhyccd.dll`, x64).
+   - macOS: QHY's macOS SDK (`libqhyccd.dylib`).
+2. Tell KFDS where the library is if it is not found automatically (it looks next to `lunar_viewer.py`, in the usual system folders and on the library path):
+
+```bash
+export QHYCCD_LIB=/usr/local/lib/libqhyccd.so          # Linux / macOS
+set QHYCCD_LIB=C:\path\to\x64\qhyccd.dll              # Windows (cmd)
+```
+
+What differs from ZWO cameras:
+
+- **Dropped frames:** the QHY SDK does not count them. The window shows *SDK drops: n/a* and the session report has `"sdk_dropped_frames": null`. Analysis drops are counted as usual.
+- **High-speed readout** is a ZWO setting; it is unavailable with QHY cameras. Use `--qhy-usb-traffic` instead (lower values give faster frames on a good USB 3 link).
+- **Offset (black level):** KFDS sets the camera's default offset, so the dark sky is not clipped at zero. Override it with `--qhy-offset`.
+- **Read modes** (for cameras that have several, such as the QHY268/600): `--qhy-read-mode N`. Planetary cameras (QHY174, QHY178, QHY462, QHY5III…) normally need none.
+- **Colour cameras** deliver their raw Bayer mosaic, as ZWO colour cameras do.
+- **RAW16** data are 12/14-bit values in the top bits of each 16-bit word; KFDS detects this, as for ZWO.
+
+- **GPS (QHY174M-GPS):** KFDS turns on the camera's GPS header and records, for every saved frame, the exposure start and end times measured by the camera's GPS, plus the GPS state (see [event format](event-format.md)). The window shows *GPS: locked … delay to PC … ms*. The header occupies the first 44 bytes of each frame; KFDS replaces them with the pixels just below, so the flash detector never sees them. `--qhy-gps off` switches it off.
+
+To check a QHY camera without the GUI: `python detector/tools/qhy_thread_check.py --seconds 4` runs the acquisition loop for a few seconds and prints what it received (with GPS data for a GPS camera).
+
+**Only one program can own the camera.** If KStars/Ekos is running, make sure its CCD/camera driver is **not** connected to the camera that KFDS uses (KStars can still run for the mount). The same goes for SharpCap, FireCapture and the like.
 
 ### Start the detector
 
@@ -78,11 +114,14 @@ Start-up options:
 
 | Option | Meaning |
 |---|---|
-| `--camera N` | Choose a camera by index (otherwise the only camera is used, or a chooser is shown) |
+| `--camera N` | Choose a camera (otherwise the only camera is used, or a chooser is shown): `N` = position among all cameras found (ZWO first), `zwo` / `qhy` = the first camera of that brand, `zwo:N` / `qhy:N` = the N-th of that brand, `qhy:<camera id>` = that QHY camera (for example `qhy:QHY174M-6b7c58b1e3d4`) |
 | `--bin 1\|2` | Sensor binning at start-up |
 | `--width W --height H` | Initial centred ROI (both required); default is the full sensor |
 | `--preview-fps F` | On-screen preview rate (default 12). Capture and flash analysis always run at full rate |
 | `--analysis-threads N` | Limit OpenCV worker threads |
+| `--qhy-offset N`, `--qhy-usb-traffic N`, `--qhy-read-mode N` | QHY cameras only: offset (black level), USB traffic, read mode (defaults: the camera's) |
+| `--qhy-gps auto\|on\|off` | QHY174M-GPS: GPS time stamps (default `auto`: on when the camera has GPS) |
+| `--start-dialog` | Choose the camera and these options in a start window instead (remembered) |
 
 ## 4. Mount control (optional)
 
@@ -155,7 +194,7 @@ python analysis/lunar_flash_photometry.py demo_events --recursive --output demo_
 | Symptom | Fix |
 |---|---|
 | `ModuleNotFoundError: PySide6` (or `cv2`, `zwoasi`) | The virtual environment is not active, or the requirements were installed into another Python. Activate it and reinstall. |
-| Camera not found / SDK error | Set `ZWO_ASI_LIB`; install the udev rules (Linux); close other programs that hold the camera (including a connected KStars camera driver). |
+| Camera not found / SDK error | Set `ZWO_ASI_LIB` (ZWO) or `QHYCCD_LIB` (QHY); install the udev rules and, for QHY, the firmware (Linux); close other programs that hold the camera (including a connected KStars camera driver). |
 | `Cannot safely connect` (Ekos) | KStars/Ekos not running in the same session, mount not connected in Ekos, or `gdbus` missing. Run `python detector/ekos_diagnostics.py` and include its output in a bug report. |
 | ASCOM COM not available | Windows only; install `pywin32` and the ASCOM Platform. |
 | The GUI does not start over SSH | PySide6 needs a display. Use the observing PC's desktop, VNC, or X forwarding. |

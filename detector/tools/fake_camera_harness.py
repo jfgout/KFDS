@@ -24,9 +24,13 @@ sys.path.insert(0, str(HERE))
 
 
 def install_permissive_qt():
+    """The Qt stand-in (qt_stub, forced even if PySide6 is installed) plus
+    permissive QtWidgets/QtGui, so lunar_viewer imports without a display."""
     import qt_stub
-    qt_stub.install()
-    if 'PySide6.QtWidgets' in sys.modules and not getattr(sys.modules['PySide6.QtWidgets'], '_lfv_stub', False):
+    if not qt_stub.install(force=True):
+        raise RuntimeError('the real PySide6.QtCore is already imported in this process; '
+                           'install the Qt stand-in first (tests/conftest.py does)')
+    if 'PySide6.QtWidgets' in sys.modules:
         return
 
     class _Meta(type):

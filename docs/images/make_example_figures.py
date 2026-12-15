@@ -8,11 +8,15 @@
 Writes (prefix ``real_event_``):
   overview.png       trigger frame, downscaled, with the flash circled and a zoomed inset
   zoom_sequence.png  native-pixel zooms of the frames around the trigger, fixed stretch
-  flash.gif          animated zoom over all saved frames (slowed down)
 
-The analysis plots in the docs come from analysis/lunar_flash_photometry.py
-run on the same event folder (difference_crops.png, lightcurve.png,
-template_lightcurve.png).  Requires numpy, Pillow and matplotlib.
+The analysis plots and the animations in the docs come from
+analysis/lunar_flash_photometry.py run on the same event folder:
+
+    python analysis/lunar_flash_photometry.py EVENT_FOLDER --gif both \
+        --gif-cutout-size 246 --gif-full-width 640 --gif-full-levels 48 --gif-hold 1000
+
+(difference_crops.png, lightcurve.png, template_lightcurve.png, cutout.gif,
+full.gif).  Requires numpy, Pillow and matplotlib.
 """
 import argparse
 import datetime as dt
@@ -22,10 +26,9 @@ import pathlib
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
-from matplotlib import font_manager
 from matplotlib.patches import Circle
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image
 
 
 def load(event):
@@ -106,32 +109,6 @@ def zoom_sequence(meta, frames, rel_ms, ti, out, r=16, offsets=(-1, 0, 1, 2)):
     plt.close(fig)
 
 
-def flash_gif(meta, frames, t, rel_ms, ti, out, r=20, zoom=6):
-    x, y = meta['trigger_xy_native']
-    lo, hi = stretch(meta, frames, ti, x, y, r)
-    font_path = font_manager.findfont('DejaVu Sans')
-    font = ImageFont.truetype(font_path, 15)
-    small = ImageFont.truetype(font_path, 12)
-    images, durations = [], []
-    side = (2 * r + 1) * zoom
-    for i, f in enumerate(frames):
-        c = np.clip((crop(f, x, y, r) - lo) / (hi - lo), 0, 1)
-        tile = Image.fromarray((c * 255).astype(np.uint8)).resize((side, side), Image.NEAREST)
-        canvas = Image.new('L', (side, side + 44), 0)
-        canvas.paste(tile, (0, 44))
-        d = ImageDraw.Draw(canvas)
-        seq = meta['frames'][i]['seq']
-        d.text((8, 4), f'frame {seq}   {rel_ms[i]:+6.0f} ms', fill=255, font=font)
-        d.text((8, 24), t[i].strftime('%Y-%m-%d %H:%M:%S.') + f'{t[i].microsecond // 1000:03d} UTC (host)',
-               fill=170, font=small)
-        if i == ti:
-            d.rectangle([1, 45, side - 2, side + 42], outline=255, width=2)
-        images.append(canvas.convert('P'))
-        durations.append(1200 if i in (ti, ti + 1) else 250)
-    images[0].save(out, save_all=True, append_images=images[1:], duration=durations, loop=0,
-                   optimize=True)
-
-
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('event', type=pathlib.Path)
@@ -142,7 +119,6 @@ def main():
     a.out.mkdir(parents=True, exist_ok=True)
     overview(meta, frames, ti, a.out / f'{a.prefix}overview.png')
     zoom_sequence(meta, frames, rel_ms, ti, a.out / f'{a.prefix}zoom_sequence.png')
-    flash_gif(meta, frames, t, rel_ms, ti, a.out / f'{a.prefix}flash.gif')
     print('written to', a.out)
 
 

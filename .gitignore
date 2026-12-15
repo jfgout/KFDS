@@ -5,6 +5,11 @@ __pycache__/
 *.egg-info/
 .venv/
 venv/
+venvs/
+
+# Windows build (packaging/windows/build.ps1)
+build/
+dist/
 
 # KFDS output (keep observations out of the repository)
 lunar_events/
@@ -16,6 +21,8 @@ session_*.json
 exposure_ladder_*.json
 geometry_*.png
 geometry_*.json
+analysis_20*/
+lunar_flash_events/
 
 # OS / editors
 .DS_Store

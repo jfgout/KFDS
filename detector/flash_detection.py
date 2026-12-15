@@ -148,15 +148,17 @@ def search_mask(shape, detection, gray=None, horn_guard=0.085, limb_guard=0.018,
     return region  # uint8, 0/255: valid OpenCV mask
 
 
-def make_packet(data, width, height, raw16, adc_depth, stamp, sequence, snapshot):
+def make_packet(data, width, height, raw16, adc_depth, stamp, sequence, snapshot, frame_meta=None):
     """Full-rate camera packet (see DEVELOPER_GUIDE, 'packet contract').
 
     ``data`` may be ``bytes``/``bytearray`` or a 1-D uint8 NumPy buffer that
     the producer will never write to again (v3.28 avoids one full-frame copy
     per frame by handing over the freshly filled SDK buffer itself).
+    ``frame_meta`` (item 8, optional): this frame's own camera data, such as
+    ``{'gps': {...}}`` from a QHY174M-GPS; ``snapshot`` is shared between frames.
     """
     return (data, int(width), int(height), bool(raw16), int(adc_depth),
-            float(stamp), int(sequence), snapshot)
+            float(stamp), int(sequence), snapshot, frame_meta)
 
 
 def _packet_nbytes(packet):
@@ -349,6 +351,13 @@ def _decode(packet):
     return np.frombuffer(data, dtype=dtype).reshape(height, width)
 
 
+def _frame_gps(packet):
+    """The GPS block of a packet's per-frame camera data, or None."""
+    meta = packet[8] if len(packet) > 8 else None
+    gps = meta.get('gps') if isinstance(meta, dict) else None
+    return gps if isinstance(gps, dict) else None
+
+
 def _write_event(outdir, frames, category, details, roi, adc_depth):
     trigger_seq = details.get('trigger_sequence')
     trigger_index = next((i for i, fr in enumerate(frames) if fr[6] == trigger_seq), len(frames)//2)
@@ -368,13 +377,26 @@ def _write_event(outdir, frames, category, details, roi, adc_depth):
                 timestamp_note='Host arrival timestamps, NOT guaranteed camera exposure UTC',
                 temperature_note='Sensor temperature is the most recent SDK telemetry sample, not an exact trigger-instant measurement.',
                 frames=[])
+    trigger_gps = _frame_gps(trigger_packet)
+    if trigger_gps is not None:
+        # Camera GPS time stamps (QHY174M-GPS): exposure start/end latched by the
+        # camera's GPS, per frame in frames[].gps. Trust them only when locked.
+        meta['trigger_gps'] = {k: trigger_gps.get(k) for k in
+                               ('start_utc', 'end_utc', 'exposure_us', 'state', 'locked', 'sequence')}
+        meta['timestamp_note'] = ('frames[].utc: host arrival times, NOT camera exposure UTC. '
+                                  'frames[].gps: exposure start/end from the camera GPS '
+                                  '(use only when gps.locked is true).')
     for i, packet in enumerate(frames):
         pixels = _decode(packet)
         filename = f'{i:03d}_frame_{packet[6]:09d}.png'
         if not cv2.imwrite(str(folder/filename), pixels, [cv2.IMWRITE_PNG_COMPRESSION, 1]):
             raise IOError(f'Could not save {filename}')
-        meta['frames'].append(dict(file=filename, utc=dt.datetime.fromtimestamp(
-            packet[5], tz=dt.timezone.utc).isoformat(), seq=packet[6]))
+        entry = dict(file=filename, utc=dt.datetime.fromtimestamp(
+            packet[5], tz=dt.timezone.utc).isoformat(), seq=packet[6])
+        gps = _frame_gps(packet)
+        if gps is not None:
+            entry['gps'] = {k: v for k, v in gps.items() if not k.endswith('_unix')}
+        meta['frames'].append(entry)
     # A separate 8-bit RGB quick-look PNG, leaving all native-depth frames intact.
     # Store trigger location in full camera-ROI pixel coordinates.
     trigger = _decode(frames[trigger_index])

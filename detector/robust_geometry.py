@@ -168,8 +168,17 @@ def _edge_points(img, noise, sigma=1.0, max_points=6000):
     good = mag > 1e-6
     ys, xs, gxv, gyv, mag = ys[good], xs[good], gxv[good], gyv[good], mag[good]
     if len(mag) > max_points:
-        # keep the strongest edges (the limb is the strongest long edge)
-        keep = np.argpartition(mag, len(mag) - max_points)[-max_points:]
+        # keep the strongest edges (the limb is the strongest long edge).
+        # v3.29: identical on every computer. np.argpartition's order depends
+        # on the CPU (numpy picks SIMD kernels at run time) and the RANSAC
+        # below draws points by index, so the fit differed between computers.
+        # The ranking uses the integer gradients that Canny saw (exact integer
+        # arithmetic; the float Sobel output differs in its last bits between
+        # OpenCV builds), a stable sort (ties by image position), and keeps
+        # the chosen points in image order.
+        qx = dx[ys, xs].astype(np.int64)
+        qy = dy[ys, xs].astype(np.int64)
+        keep = np.sort(np.argsort(-(qx * qx + qy * qy), kind='stable')[:max_points])
         ys, xs, gxv, gyv, mag = ys[keep], xs[keep], gxv[keep], gyv[keep], mag[keep]
     return (np.column_stack((xs, ys)).astype(np.float64),
             np.column_stack((gxv / mag, gyv / mag)).astype(np.float64),
@@ -335,7 +344,7 @@ def fit_limb_circle(img, noise=None, prior=None, expected_radius=None, seed=7,
     # cheap pre-score on a subset, full score on the best few
     sub = rng.choice(n, size=min(n, 700), replace=False)
     pre = _score_hypotheses(P[sub], G[sub], W[sub], hx, hy, hr)
-    top = np.argsort(pre)[::-1][:40]
+    top = np.argsort(-pre, kind='stable')[:40]       # v3.29: same order on every CPU
     full = _score_hypotheses(P, G, W, hx[top], hy[top], hr[top])
     # Silhouette containment: the sunlit Moon lies entirely INSIDE its limb.
     # A circle fitted to a (polarity-consistent) gibbous terminator arc leaves

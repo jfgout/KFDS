@@ -125,5 +125,83 @@ class PhotometryCLI(unittest.TestCase):
         self.assertIn('Found 2 event(s)', out)
 
 
+def gif_info(path):
+    with Image.open(path) as g:
+        durations = []
+        for i in range(g.n_frames):
+            g.seek(i)
+            durations.append(g.info.get('duration'))
+        return g.size, g.n_frames, durations
+
+
+class GifOptions(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = pathlib.Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_both_gifs_sizes_frames_and_timing(self):
+        folder = make_event(self.root / 'events')
+        code, out = run(folder, '--gif', 'both', '--gif-interval', '150', '--gif-hold', '900',
+                        '--gif-cutout-size', '240', '--gif-full-width', '100')
+        self.assertEqual(code, 0, out)
+        cut = folder / 'photometry' / 'cutout.gif'
+        full = folder / 'photometry' / 'full.gif'
+        (cw, ch), n, durations = gif_info(cut)
+        self.assertEqual(n, 21)
+        self.assertEqual(cw, 240)
+        self.assertGreater(ch, 240)                       # label band above the image
+        self.assertEqual(durations[10], 900)              # trigger held
+        self.assertEqual(durations[11], 900)              # next frame held
+        self.assertEqual(durations[0], 150)
+        (fw, fh), n_full, _ = gif_info(full)
+        self.assertEqual((fw, fh, n_full), (100, 100, 21))
+
+    def test_frame_range_labels_and_loop(self):
+        folder = make_event(self.root / 'events')
+        code, out = run(folder, '--gif', 'cutout', '--gif-before', '2', '--gif-after', '1',
+                        '--gif-no-labels', '--gif-cutout-size', '120', '--gif-loop', '3')
+        self.assertEqual(code, 0, out)
+        size, n, _ = gif_info(folder / 'photometry' / 'cutout.gif')
+        self.assertEqual(n, 4)                            # 2 before + trigger + 1 after
+        self.assertEqual(size, (120, 120))                # no label band
+        self.assertFalse((folder / 'photometry' / 'full.gif').exists())
+
+    def test_full_gif_native_size_and_no_upscale(self):
+        folder = make_event(self.root / 'events')
+        code, out = run(folder, '--gif', 'full', '--gif-full-width', '0')
+        self.assertEqual(code, 0, out)
+        self.assertEqual(gif_info(folder / 'photometry' / 'full.gif')[0], (121, 121))
+        folder2 = make_event(self.root / 'events2')
+        code, out = run(folder2, '--gif', 'full', '--gif-full-width', '500')
+        self.assertEqual(code, 0, out)
+        self.assertEqual(gif_info(folder2 / 'photometry' / 'full.gif')[0], (121, 121))
+
+    def test_difference_mode_sixteen_bit_and_edge_padding(self):
+        folder = make_event(self.root / 'events', sixteen_bit=True, xy=(13.2, 60.0))
+        code, out = run(folder, '--crop-radius', '12', '--annulus-inner', '6',
+                        '--annulus-outer', '11', '--display-radius', '8', '--template-radius', '4',
+                        '--gif', 'cutout', '--gif-cutout-mode', 'difference',
+                        '--gif-cutout-radius', '20')
+        self.assertEqual(code, 0, out)
+        self.assertEqual(gif_info(folder / 'photometry' / 'cutout.gif')[1], 21)
+
+    def test_no_gifs_for_events_skipped_by_only_consecutive(self):
+        make_event(self.root / 'events', name='PULSE', amps=(120.0, 0.0))
+        code, out = run(self.root / 'events', '--recursive', '--only-consecutive',
+                        '--gif', 'both', '--output', self.root / 'r')
+        self.assertEqual(code, 0, out)
+        self.assertFalse((self.root / 'r' / 'PULSE').exists())
+
+    def test_invalid_gif_options_are_rejected(self):
+        folder = make_event(self.root / 'events')
+        for bad in (['--gif-interval', '5'], ['--gif-cutout-size', '4'],
+                    ['--gif-full-levels', '1'], ['--gif-cutout-range', '10', '5']):
+            code, out = run(folder, '--gif', 'both', *bad)
+            self.assertEqual(code, 2, (bad, out))
+
+
 if __name__ == '__main__':
     unittest.main()
