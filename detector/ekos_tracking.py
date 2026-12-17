@@ -459,17 +459,41 @@ def corrections(matrix, error_xy, max_pulse_ms=300, fraction=0.65, min_pulse_ms=
 
 
 def estimate_backlash_ms(responses):
-    """Estimate relative first-after-reversal lost movement at calibrated speed.
+    """Estimate the reversal slack (backlash) of each direction, in ms of pulse.
 
-    Compare the first pulse after a direction reversal to a subsequent pulse in
-    the same direction. This is a *proxy* for slack (tracking drift, mount
-    acceleration, and seeing also affect the estimate), capped at one pulse.
+    ``responses[d]`` lists calibration pulses ``(dx, dy, ms[, run_id])``.
+
+    With run ids (guide-pulse calibration): the last run of each direction
+    is used.  Its final pulse gives the engaged rate (px/ms); every earlier
+    pulse of the run contributes the part of its length that did not move
+    the Moon at that rate.  Slack spread over several pulses (heavy backlash)
+    is therefore added up, not capped at one pulse.
+
+    Without run ids (8x motion calibration, v3.27 rule): compare the first
+    pulse after a reversal with the following one, capped at one pulse.
+    This is a *proxy* for slack: drift, acceleration and seeing also enter.
     """
     result = {}
     for direction in ('N', 'S', 'E', 'W'):
         measurements = responses.get(direction, [])
         if len(measurements) < 2:
             result[direction] = 0.0
+            continue
+        if all(len(m) >= 4 for m in measurements):
+            last_run = measurements[-1][3]
+            run = [m for m in measurements if m[3] == last_run]
+            engaged = np.asarray(run[-1][:2], float) / max(float(run[-1][2]), 1e-9)
+            speed = float(np.linalg.norm(engaged))
+            if speed <= 0:
+                result[direction] = 0.0
+                continue
+            unit = engaged / speed
+            lost = 0.0
+            for m in run[:-1]:
+                ms = float(m[2])
+                moved_ms = float(np.dot(np.asarray(m[:2], float), unit)) / speed
+                lost += max(0.0, min(ms, ms - moved_ms))
+            result[direction] = lost
             continue
         # For N/E use the LAST reversal pair after S/W, not the first
         # pair at calibration start or after switching axes.
@@ -518,7 +542,7 @@ class GuideProfile:
 PROFILES = {
     'motion': GuideProfile('motion', 50, 250, 5.0, 0.8, 40, 140, 0, 500, 0.0, 12, 2, 0.0,
                            strike_margin=1.5),
-    'guide': GuideProfile('guide', 20, 1500, 2.0, 0.3, 600, 2100, 2000, 6000, 0.3, 5, 4, 2.0,
+    'guide': GuideProfile('guide', 20, 1500, 2.0, 0.3, 4000, 6000, 2000, 6000, 0.3, 5, 4, 2.0,
                           strike_margin=2.0, max_correction_px=6.0, max_pulse_cap_ms=6000),
 }
 

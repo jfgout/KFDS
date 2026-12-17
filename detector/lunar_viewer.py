@@ -2135,14 +2135,15 @@ class MainWindow(QMainWindow):
             'moves ~15× faster.  Changing the method requires a new calibration.')
         self.correction_mode.currentIndexChanged.connect(self.on_correction_mode_changed)
         self.guide_cal_pulse = QSpinBox()
-        self.guide_cal_pulse.setRange(500, 6000)
+        self.guide_cal_pulse.setRange(100, 6000)
         self.guide_cal_pulse.setSingleStep(250)
         self.guide_cal_pulse.setValue(2000)
         self.guide_cal_pulse.setSuffix(' ms guide calibration step')
         self.guide_cal_pulse.setToolTip(
-            'Guide-pulse calibration step.  Aim for 8-12 px of movement; the '
-            'step is lengthened automatically (up to 6 s) if the Moon moves '
-            'less than 3 px.')
+            'Guide-pulse calibration step.  Aim for 5-12 px of movement.  After a '
+            'reversal the step is repeated until backlash is taken up; it is '
+            'lengthened (up to 6 s) only if the engaged mount moves the Moon '
+            'less than 3 px, and halved (down to 100 ms) if one pulse moves it too far.')
         self.manual_panel = QWidget()
         manual_grid = QGridLayout(self.manual_panel)
         self.motion_buttons = {}
@@ -4044,12 +4045,147 @@ class MainWindow(QMainWindow):
         self.calibration_recovering = False
         self.calibration_mode = self.active_pulse_mode()
         self.calibration_guide_ms = int(self.guide_cal_pulse.value())
+        self.calibration_run = []
+        self.calibration_run_id = 0
+        self.calibration_note = ''
         self.settle_until = time.monotonic()
         self.advance_calibration(time.monotonic())
 
+    # ---- guide-pulse calibration with reversal slack (backlash) -----------
+    CAL_MIN_GUIDE_MS = 100            # shortest calibration step after halving
+    CAL_SLACK_BUDGET_MS = 20000       # pulse time allowed to take up slack per run
+    CAL_ENGAGED_PX = 3.0              # a pulse must move at least this much to count
+
+    def _guide_calibration_measure(self, dx, dy, motion, too_far):
+        """Evaluate one guide-calibration pulse.  Returns True when the
+        caller should go on to issue the next pulse (same or next step),
+        False when calibration stopped.
+
+        Each pair in the sequence (N N, S S, ...) is a *run* in one direction.
+        After a reversal the first pulses may only take up slack (backlash):
+        they barely move the Moon.  v3.28 first doubled the step on any small
+        move, so with backlash the step grew while the gears were slack, and
+        the first engaged pulse then moved the Moon too far.  Now:
+
+        * the step length is kept while slack is being taken up (until the
+          Moon moves at a steady rate, within a 20 s pulse budget per run);
+        * it is doubled only when the mount is engaged (two consecutive
+          pulses at a similar rate) and still moves less than 3 px;
+        * a pulse that moves the Moon too far halves the step and repeats it
+          (down to 100 ms) instead of stopping calibration.
+        """
+        ms = int(self.calibration_pulse_ms)
+        direction = self.calibration_direction
+        # The Moon moved, whatever we decide: rebase the trusted centre.
+        self.detector.confirm_mount_motion()
+        self.calibration_direction = None
+        if motion > too_far:
+            if ms > self.CAL_MIN_GUIDE_MS:
+                self.calibration_guide_ms = max(self.CAL_MIN_GUIDE_MS, ms // 2)
+                self.guide_cal_pulse.setValue(self.calibration_guide_ms)
+                self._calibration_note(
+                    f'Calibration: {motion:.0f} px for {ms} ms (too far); repeating with '
+                    f'{self.calibration_guide_ms} ms guide pulses')
+                return True                  # same step, shorter pulse
+            self.calibration_step = None
+            self.detector.set_calibration_active(False)
+            self.detector.set_mount_verification(False)
+            self._calibration_note(
+                f'Calibration stopped: {motion:.0f} px for a {ms} ms guide pulse. Lower the '
+                'guide rate in the mount driver (or use binning / a smaller image scale).')
+            return False
+        run = self.calibration_run
+        # Once this axis has an engaged response (from the other direction or
+        # an earlier run), judge movement ALONG the axis, so that slow drift
+        # during slack take-up is not mistaken for a short step.
+        unit = self._calibration_axis_unit(direction)
+
+        def moved(r):
+            if unit is None:
+                return math.hypot(r[0], r[1])
+            return max(0.0, r[0] * unit[0] + r[1] * unit[1])
+        motion = moved((dx, dy))
+        rate = motion / max(ms, 1)
+        prev_rate = (moved(run[-1]) / max(run[-1][2], 1)) if run else None
+        response = (dx, dy, ms, self.calibration_run_id)
+        self.calibration_responses.setdefault(direction, []).append(response)
+        run.append(response)
+        spent = sum(r[2] for r in run)
+        first_of_pair = self.calibration_step % 2 == 0
+        engaged = (prev_rate is not None and motion >= self.CAL_ENGAGED_PX and
+                   prev_rate >= 0.6 * rate)
+        if first_of_pair:
+            self.calibration_step += 1       # the pair's second pulse follows
+            return True
+        if engaged:
+            self.calibration_step += 1       # run complete
+            self._start_calibration_run()
+            return True
+        # Still slack: no movement yet, the previous pulse barely moved, or the
+        # rate is still climbing (gears engaging part-way through the run).
+        still_slack = prev_rate is None or motion < 1.0 or prev_rate * ms < 1.0 or \
+            prev_rate < 0.6 * rate
+        if still_slack and spent < self.CAL_SLACK_BUDGET_MS:
+            tiny = 0
+            for r in reversed(run):
+                if moved(r) >= 1.0:
+                    break
+                tiny += 1
+            if tiny >= 4 and ms < profile_for('guide').calibration_max_ms:
+                # Four pulses without movement: either a lot of slack or a very
+                # slow guide rate.  Lengthen the step; if the engaged mount then
+                # moves too far, the overshoot rule halves it again.
+                self.calibration_guide_ms = min(profile_for('guide').calibration_max_ms, 2 * ms)
+                self.guide_cal_pulse.setValue(self.calibration_guide_ms)
+                self._calibration_note(
+                    f'Calibration: no movement after {tiny} pulses of {ms} ms ({direction}); '
+                    f'trying {self.calibration_guide_ms} ms')
+                return True
+            self._calibration_note(
+                f'Calibration: taking up reversal slack ({direction}, {spent / 1000:.1f} s of '
+                f'pulses so far, last move {motion:.1f} px)…')
+            return True                      # repeat this step, same length
+        if motion < self.CAL_ENGAGED_PX and ms < profile_for('guide').calibration_max_ms:
+            # Engaged but too little motion per pulse: a genuinely short step.
+            self.calibration_guide_ms = min(profile_for('guide').calibration_max_ms, 2 * ms)
+            self.guide_cal_pulse.setValue(self.calibration_guide_ms)
+            self._calibration_note(
+                f'Calibration: {motion:.1f} px for {ms} ms; repeating with '
+                f'{self.calibration_guide_ms} ms guide pulses')
+            return True
+        # Budget used up (or already at the longest step): accept and move on;
+        # calibrate_vectors() reports if the result is unusable.
+        self.calibration_step += 1
+        self._start_calibration_run()
+        return True
+
+    def _calibration_note(self, text):
+        """Explain the last calibration decision; shown with the next
+        'Calibrating …' status (which would otherwise overwrite it)."""
+        self.calibration_note = str(text)
+        self.track_status.setText(self.calibration_note)
+
+    def _calibration_axis_unit(self, direction):
+        """Unit image vector of an ENGAGED move in ``direction``, from an
+        earlier completed run of this direction or the opposite one."""
+        opposite = {'N': 'S', 'S': 'N', 'E': 'W', 'W': 'E'}[direction]
+        for d, sign in ((direction, 1.0), (opposite, -1.0)):
+            done = [r for r in self.calibration_responses.get(d, [])
+                    if len(r) >= 4 and r[3] < self.calibration_run_id]
+            if done:
+                v = np.array(done[-1][:2], float) * sign
+                n = float(np.linalg.norm(v))
+                if n >= self.CAL_ENGAGED_PX:
+                    return v / n
+        return None
+
+    def _start_calibration_run(self):
+        self.calibration_run = []
+        self.calibration_run_id += 1
+
     def advance_calibration(self, now):
         # Guide-rate steps are longer (and may be lengthened automatically).
-        limit = 360 if getattr(self, 'calibration_mode', None) == 'guide' else 180
+        limit = 600 if getattr(self, 'calibration_mode', None) == 'guide' else 180
         if now - self.calibration_started > limit:
             self.tracking_failed('Calibration timed out waiting for reliable frames')
             return
@@ -4083,39 +4219,25 @@ class MainWindow(QMainWindow):
             dx = self.latest_moon[0] - self.calibration_baseline[0]
             dy = self.latest_moon[1] - self.calibration_baseline[1]
             motion = math.hypot(dx, dy)
-            if motion > max(20.0, min(self.roi[2], self.roi[3]) * 0.035):
-                self.calibration_step = None
-                self.calibration_direction = None
-                self.detector.set_calibration_active(False)
-                self.detector.set_mount_verification(False)
-                self.track_status.setText(
-                    f'Calibration stopped: {motion:.0f}px in one pulse, ' +
-                    ('shorten the guide calibration step' if self.calibration_mode == 'guide'
-                     else 'lower Ekos slew rate'))
-                return
-            if (self.calibration_mode == 'guide' and motion < 3.0 and
-                    self.calibration_guide_ms < profile_for('guide').calibration_max_ms):
-                # v3.28: the guide rate x pixel scale is not known in advance.
-                # Too small a response: lengthen the step and repeat it.  The
-                # small movement is a verified commanded move (rebased below).
-                old_ms = self.calibration_guide_ms
-                self.calibration_guide_ms = min(profile_for('guide').calibration_max_ms,
-                                                2 * self.calibration_guide_ms)
-                self.guide_cal_pulse.setValue(self.calibration_guide_ms)
-                self.track_status.setText(
-                    f'Calibration: {motion:.1f} px for {old_ms} ms; repeating with '
-                    f'{self.calibration_guide_ms} ms guide pulses')
-                self.calibration_direction = None
-                self.calibration_baseline = None
-                # fall through: the same step is re-issued below
-                motion = None
-            # Only a fresh, plausible post-pulse measurement may update the
-            # persistent trusted center reference.
-            self.detector.confirm_mount_motion()
-            # Preserve all repeated pulses, including the first pulse after
-            # reversing a motor. The second same-direction pulse is taken as
-            # the fully engaged response for that direction.
-            if motion is not None:
+            too_far = max(20.0, min(self.roi[2], self.roi[3]) * 0.035)
+            if self.calibration_mode == 'guide':
+                if not self._guide_calibration_measure(dx, dy, motion, too_far):
+                    return
+            else:
+                if motion > too_far:
+                    self.calibration_step = None
+                    self.calibration_direction = None
+                    self.detector.set_calibration_active(False)
+                    self.detector.set_mount_verification(False)
+                    self.track_status.setText(
+                        f'Calibration stopped: {motion:.0f}px in one pulse, lower Ekos slew rate')
+                    return
+                # Only a fresh, plausible post-pulse measurement may update the
+                # persistent trusted center reference.
+                self.detector.confirm_mount_motion()
+                # Preserve all repeated pulses, including the first pulse after
+                # reversing a motor. The second same-direction pulse is taken as
+                # the fully engaged response for that direction.
                 response = (dx, dy, self.calibration_pulse_ms)
                 self.calibration_responses.setdefault(self.calibration_direction, []).append(response)
                 self.calibration_direction = None
@@ -4168,9 +4290,12 @@ class MainWindow(QMainWindow):
                                      else self.pulse_duration.value())
         self.calibration_step_started = now
         self.calibration_direction = direction
+        note = getattr(self, 'calibration_note', '')
+        self.calibration_note = ''
         self.track_status.setText(f'Calibrating {direction} ({self.calibration_step+1}/{len(directions)}, '
                                   f'{self.calibration_pulse_ms} ms '
-                                  f'{"guide pulse" if self.calibration_mode == "guide" else "8× move"})…')
+                                  f'{"guide pulse" if self.calibration_mode == "guide" else "8× move"})…'
+                                  + (f'  [{note}]' if note else ''))
         if not self.start_pulse(direction, self.calibration_pulse_ms, 'calibration',
                                 mode=self.calibration_mode):
             self.calibration_step = None
@@ -4294,7 +4419,7 @@ class MainWindow(QMainWindow):
         samples = self.calibration_responses.get(direction, [])
         if not samples:
             return None
-        dx, dy, ms = samples[-1]
+        dx, dy, ms = samples[-1][:3]
         if not ms:
             return None
         return dx * milliseconds/ms, dy * milliseconds/ms
